@@ -29,7 +29,7 @@ from core.analysis import load_prediction_database, run_plots
 from core.plotstuff import PlotStuff
 from core.analysis import run_results_analysis, build_prediction_database, save_prediction_database
 
-BASELINES = [] # "linearregression", "posner", "persistence"
+BASELINES = ["linearregression"] # "posner", "persistence"
 CHAMPIONS = ["sin", "rnn", "nn", "zero", "rope"]  
 AUTOGLUON = list(AUTOGLUON_MODELS)   # tft, chronos2: champions too, but trained under Python 3.12
 ALL_MODELS = BASELINES + CHAMPIONS #+ AUTOGLUON

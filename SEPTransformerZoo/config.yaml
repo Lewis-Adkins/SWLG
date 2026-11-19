@@ -22,7 +22,7 @@ evaluate:
   true_vs_pred: True
 
 data:
-  prediction_time: [6,12]   
+  prediction_time: [18,24]   
   train_split: 0.8
   use_phases: False  
 

@@ -6,9 +6,13 @@
 
 ---
 
-# RQ1: Do Machine Learning Models forcast high energy proton flux more accurately than than baseline models
+# RQ1: How does the forecasting performance of deep-learning models compare with statistical and other machine-learning approaches in predicting high-energy solar proton flux?
 
-Do deep-learning models (RoPE, Sin, Zero Transformers, AutoGluon TFT, Chronos-2) forecast >10 MeV proton flux 30 min (t+6) and 60 min (t+12) ahead more accurately with smaller time lag, than statistical baselines,  (linear regression, persistence) and or machine learning models (RNN, NN)?
+Replicates Torres and compares the transformers (RoPE, Sin, Zero, AutoGluon TFT, Chronos-2) with their RNN and NN, and with statistical/physics baselines (linear regression, persistence, Posner).
+
+- **Inputs:** same as Torres: a 2 h SEP window, predicting >10 MeV proton flux at $t+6$ (30 min) and $t+12$ (60 min).
+- **Model size:** parameter counts recorded and matched, so all models are small and comparable.
+- **Purpose:** a baseline of operating conditions. Are the new models comparable to Torres and to the statistical/physics models?
 
 ## RQ1.1 Accuracy and timing (one-sided Welch t-test, unequal variances)
 
@@ -55,51 +59,53 @@ Each null hypothesis says the champion ($c$) is no better than the baseline ($b$
 
 ---
 
-# RQ2: What is the maximum time in the future SEP models can predict high energy proton fluxes
-**Alt: given a fixed input time window of measured SEP fluxes on SOHO, how far can forecast models predict high energy ptoons $>10$ MeV into the future
-What is the best we can do as a predicitn for a fixed time series input (windwo)
+# RQ2: What is the relationship between forecasting performance and the scale of machine-learning models?
 
-<!-- How Far Ahead Can an Attention Based Model Predict High Energy Protons $>10$ MeV In the Future? -->
+RQ1 gives an initial reading of how each model predicts protons. Now add complexity (embedding length `dim_val`, `n_layers`, `n_encoder_layers`, `n_heads`, batch size, etc.) and compare the new >10 MeV predictions with RQ1. Transformers have been proposed to scale better than NN and RNN models [Xu 2025](https://arxiv.org/html/2501.01394v1).
 
-For each event we want to forecast we give our model $2$ hours of particle data to predict the proton flux $30,60$ minutes ahead. what is the difference in forecasting skill between $30,60$ minutes? What if we also included $90,120,150$ ahead? Is this relationship linear? When does it start to resemble persistence?
+- Are improvements or degradations apparent?
+- Do all models improve at the same rate, and across all metrics?
+- If skill plateaus, where and why?
+- Does the added complexity justify the improvement? **To do:** define "acceptable improvement".
 
-**Skill against forecast horizon.**
-
-![RQ2 HSS vs horizon (FAKE)](results/metrics_analysis/rq3/rq3_hss_horizon_FAKE.png)
-
----
-
-# RQ3:  What is the influence on high energy proton predictions from "length generalization"
-length generalization coined by kazemnejad 2023.
-
-alt: what is the influence on high energy proton predictions with increased SEP context window.
-alt2: How does a forecast score for high energy protons $>10$ MeV change as we increase the context window temporal length of SEPs
-[[Kazemnejad 2023]]
-[[]]
- <!-- How does a Forecast Score for High Energy Protons $>10$ MeV Change As we Increase SEP the context window temporal length of SEPs -->
-
-The models so far has only ever used a time window of $2$ hours to predict $30,60$ minutes into tehe future. What if instead we allowed it to see $4,6,8,10$ hours into the past for the same $30,60$ minute prediction? 
-
-It has been proposed that a transformer architecture does not struggle with long range dependecies and irregular patterns we expect to see in a dynamical system as space weather.This is because attention models considers all time steps in parallel while RNN and NN processes data sequentially. This causes RNN and NN to forget previous established patterns critical to forecasting SEPs. We hypothesize that a transformer would diverge in performance from all the other models and improve skill score, while a RNN and NN would plataue at a shorter time window.
-
-
-![RQ3 HSS vs window (FAKE)](results/metrics_analysis/rq4/rq4_hss_window_FAKE.png)
-
----
-
-# RQ4: What is the behavoir on SEP forecast models as we scale models up.
-alt: for a hyperparameterization search of ML and Attention models, what configuration maximizes forecast skill score?
-
-How sensitive is forecast skill to model size and training hyperparameters? Transformers has been proposed to scale far better than ML NN and RNN models.
-
-[Xu 2025](https://arxiv.org/html/2501.01394v1)
-
-| Hyperparameter | Current value |
+| Hyperparameter | RQ1 value |
 |---|---|
 | `dim_val` | 16 |
 | `n_encoder_layers` | 1 |
 | `n_heads` | 2 |
 | `learning_rate` | 0.001 |
+
+---
+
+# RQ3: To what extent does the duration of the historical SEP observational window influence forecasting performance?
+
+Take each model at the scale where skill plateaus in RQ2, then look for further gains from more context. RQ1–RQ2 use 2 h of input; extend to 4, 6, 8, 10 h so models see more of the electron–proton behaviour before predicting.
+
+- Is the change in skill score worth the added context?
+- How much extra training time does it cost?
+- Only $t+6$ and $t+12$, or longer horizons too (see RQ4)?
+
+**Hypothesis:** attention sees all time steps in parallel, while RNNs and NNs process data sequentially and forget earlier patterns, so transformers should handle long-range dependencies and irregular patterns better. We expect transformer skill to keep improving with window length and diverge from the other models, while RNN and NN plateau at a shorter window.
+
+![RQ3 HSS vs window (FAKE)](results/metrics_analysis/rq4/rq4_hss_window_FAKE.png)
+
+---
+
+# RQ4: At what lead time do models' high-energy proton predictions cross a degradation threshold?
+
+With a fixed 2 h SEP window, how far ahead can models predict >10 MeV protons with acceptable accuracy (e.g. 30, 60, 90, 120, 150 min)? The ML community calls this "length generalization" [[Kazemnejad 2023]].
+
+**Defining the threshold** (the key question):
+1. **Statistical:** residual analysis.
+2. **Persistence:** the lead time at which a model's skill falls below persistence.
+3. **Operational (CY27):** include satellite operator response time $R$ (see RQ5).
+
+- Where does each model cross the threshold?
+- Is the decline in skill linear with lead time?
+
+![RQ4 HSS vs horizon (FAKE)](results/metrics_analysis/rq3/rq3_hss_horizon_FAKE.png)
+
+---
 
 # RQ5: What SEP forecast time provided by satellite at L1 is sufficient enough for satelite operators to make informed safeguarding decisions? How does it change from aquiring solar storm characyeristic data from other satelittes at different orbits
 What is the end-to-end response time from SEP detection at L1 to satellite safe mode, and do ML forecasts of >10 MeV protons provide warning that exceeds it for GEO and polar LEO satellites? from [[LaNeve 2024]], we have *what* operators did during the 2024 solar maximum but not *how long* each step takes.
