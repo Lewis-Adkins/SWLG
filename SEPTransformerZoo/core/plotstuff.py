@@ -1,42 +1,44 @@
+from ast import literal_eval
 from pathlib import Path
 
 import matplotlib
+import matplotlib.axes
+import matplotlib.dates as mdates
 import numpy as np
 import pandas as pd
 import tkinter as tk
-from matplotlib.colors import to_rgba
-from matplotlib.lines import Line2D
-from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.colors import BoundaryNorm, ListedColormap, to_rgba
+from matplotlib.figure import Figure
+from matplotlib.legend_handler import HandlerTuple
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import FormatStrFormatter, MaxNLocator, MultipleLocator
 
 from lib.utils.events import read_event_timestamps
 
-# Font sizes for the figures saved into the LaTeX paper (11 pt text, 12 pt labels and titles).
-# Used as a decorator: @matplotlib.rc_context(PAPER_RC)
-PAPER_RC = {'font.size': 11, 'axes.titlesize': 12, 'axes.labelsize': 12, 'xtick.labelsize': 11,
-            'ytick.labelsize': 11, 'legend.fontsize': 11, 'figure.titlesize': 12}
-
 
 class PlotStuff:
-    # Takes an Analysis object and reads its settings (metrics, times, baseline names,
-    # results folder) from it, so the two classes never disagree.
-    # analysis=None is enough for the data overview plots (plot_flux_series etc.), which only read data/.
+    '''
+    Every figure of the study. Takes an Analysis object and reads its settings (metrics, horizons, model names,
+    results folder) from it; analysis=None is enough for the data overview plots, which only read data/.
 
-    # ---------- AGU journal figure style (Space Weather / JGR: Space Physics, agujournal class) ----------
-    # AGU graphic requirements: text ~8 pt at final print size (sub/superscripts ~6 pt); Arial, Helvetica, Times
-    # or Symbol, embedded; lines >= 0.5 pt; one column 50-85 mm, two columns 105-170 mm, height <= 228 mm;
-    # PDF/EPS preferred (raster 300-600 ppi, RGB); no "Figure 1"/caption inside the graphic; panels (a), (b), ...
-    # Save at the final size (AGU_ONE_COL / AGU_TWO_COL) and include in LaTeX at \textwidth (two-column) or
-    # \columnwidth (one-column) without rescaling, so 8 pt here is 8 pt in print.
-    # Use inside a method as: with matplotlib.rc_context(self.AGU_RC): ...
-    MM = 1 / 25.4                 # inches per mm
-    AGU_ONE_COL = 85 * MM         # 3.35 in
-    AGU_TWO_COL = 170 * MM        # 6.69 in
-    AGU_MAX_H = 228 * MM          # 8.98 in
+    Paper figures follow the AGU graphic requirements: text about 8 pt at print size, Times New Roman, lines >= 0.5 pt,
+    two-column width 170 mm, height <= 228 mm, saved as PNG, panels labelled (a), (b), ...
+    They are drawn inside matplotlib.rc_context(AGU_RC) at their final size, so LaTeX includes them unscaled.
+
+    pyplot is imported inside the functions that need it: models/baseline_model.py imports this module, and the
+    Agg backend must be chosen (lib/torres/stats.py) before pyplot is first imported.
+    '''
+
+    MM = 1 / 25.4
+    AGU_TWO_COL = 170 * MM
+    AGU_MAX_H_MM = 228
     AGU_RC = {
-        'font.family': 'sans-serif',
-        'font.sans-serif': ['Arial', 'Helvetica', 'DejaVu Sans'],
-        'mathtext.fontset': 'custom', 'mathtext.rm': 'Arial', 'mathtext.it': 'Arial:italic',
+        'font.family': 'serif',
+        'font.serif': ['Times New Roman', 'Times', 'DejaVu Serif'],
+        'mathtext.fontset': 'custom', 'mathtext.rm': 'Times New Roman', 'mathtext.it': 'Times New Roman:italic',
+        'mathtext.bf': 'Times New Roman:bold',
         'font.size': 8, 'axes.titlesize': 8, 'axes.labelsize': 8,
         'xtick.labelsize': 7, 'ytick.labelsize': 7, 'legend.fontsize': 7,
         'axes.linewidth': 0.6, 'lines.linewidth': 1.0, 'patch.linewidth': 0.6,
@@ -44,47 +46,191 @@ class PlotStuff:
         'grid.linewidth': 0.5,
         'legend.frameon': False,
         'savefig.dpi': 600, 'savefig.bbox': 'tight', 'savefig.pad_inches': 0.02,
-        'pdf.fonttype': 42, 'ps.fonttype': 42,          # embed TrueType fonts
+        'pdf.fonttype': 42, 'ps.fonttype': 42,
     }
+    PAPER_FIGS = Path(r'C:\Users\Lewis\Documents\SWLG-Paper\figs')
 
-    @staticmethod
-    def agu_panel_label(ax, letter: str, x: float = -0.02, y: float = 1.02) -> None:
-        # AGU-style multipart label: bold lowercase letter in parentheses at the top left of the axes
-        ax.text(x, y, f'({letter})', transform=ax.transAxes, ha='right', va='bottom', fontsize=8, weight='bold')
+    PALETTE = ('#003a7d', '#008dff', '#ff73b6', '#c701ff', '#4ecb8d', '#ff9d3a', '#f9e858', '#d83034')
+    MODEL_COLOURS = {'persistence': '#0b0b0b', 'posner': PALETTE[5], 'linearregression': PALETTE[0],
+                     'nn': PALETTE[1], 'rnn': PALETTE[3], 'rope': PALETTE[7], 'sin': PALETTE[2], 'zero': PALETTE[4],
+                     'nope': '#8c510a',
+                     'tft': PALETTE[6], 'chronos2': '#777777'}
+    EVENT_MARKERS = ('o', 's', '^', 'D', 'v')
+    PHASE_FOLDERS = {'phases': 'phases', 'nophases': 'no_phases'}
+    PHASE_TITLES = {'phases': 'Phases', 'nophases': 'No Phases'}
+    LAG_DISQUALIFIED = frozenset({'posner'})
+    LAG_NOTE = ('posner is disqualified from the lag "best" counts:\n'
+                'it over-predicts in steps, so its lags are\nmostly exactly 0 without forecasting well')
+    REJECT_C = '#0ca30c'
+    KEEP_C = '#d03b3b'
+    NA_C = '#e1e0d9'
+    GRID_C = '#e1e0d9'
 
-    def __init__(self, analysis=None, show: bool = False):
+    FLUX_MIN_GAP = pd.Timedelta(days=7)
+    FLUX_SHOWN_GAP = pd.Timedelta(days=2)
+    FLUX_ELECTRON_ALPHA = 0.18
+    TIMELINE_MARKERS = {'SC23Min': (pd.Timestamp('1996-08-01'), 'left', '#0b0b0b', 1.0, 1.0),
+                        'EPHIN failure': (pd.Timestamp('1996-10-31'), 'right', '#d83034', 0.5, 0.8),
+                        'SC23Max': (pd.Timestamp('2001-11-01'), 'left', '#0b0b0b', 1.0, 1.0)}
+
+    SUMMARY_TOP_METRICS = (('MAE', 'MAE (ln flux)'), ('MSE', 'MSE (ln flux²)'), ('O2P lag', 'O2P lag (steps)'),
+                           ('PE', 'PE'))
+    SUMMARY_BOTTOM_METRICS = (('F1', 'F1'), ('HSS2', r'HSS$_2$'), ('TSS', 'TSS'))
+    SUMMARY_PANEL_BG = '#f2f2f2'
+    SUMMARY_SE_C = '#4a4a4a'
+
+    RQ1_METRICS = ('MAE', 'PE', 'ln10 lag', 'F1', 'HSS2', 'TSS')
+    RQ1_LABELS = {'persistence': 'Persistence', 'posner': 'Posner (2007)', 'linearregression': 'Linear regression',
+                  'nn': 'NN', 'rnn': 'RNN', 'rope': 'RoPE Transformer', 'sin': 'Sin Transformer',
+                  'zero': 'Zero Transformer', 'nope': 'NoPE Transformer', 'tft': 'TFT', 'chronos2': 'Chronos-2'}
+    RQ1_METRIC_LABELS = {'MAE': 'MAE', 'PE': 'PE', 'ln10 lag': 'Lag', 'F1': 'F1', 'HSS2': r'HSS$_2$', 'TSS': 'TSS'}
+    PERSISTENCE_LINE_C = ('#0b0b0b', '#8a8a8a')
+    PERSISTENCE_LINE_LS = ('-', ':')
+    HORIZON_MARKERS = ('o', 's', '^', 'D')
+
+    def __init__(self, analysis=None, show: bool = False) -> None:
+        '''
+        arg1 analysis: Analysis object (None for the data overview plots)
+        arg2 show: open the histogram booklet window (blocks until closed); PNGs are saved either way
+        return: None
+        source: none (utility); palette: "Bright" palette, simplifiedsciencepublishing.com
+        '''
         self.analysis = analysis
-        self.show     = show   # open the histogram booklet window (blocks until closed); PNGs are saved either way
-        # "Bright" palette from simplifiedsciencepublishing.com, in the order listed there.
-        self.palette  = ['#003a7d', '#008dff', '#ff73b6', '#c701ff',
-                         '#4ecb8d', '#ff9d3a', '#f9e858', '#d83034']
-        self.best_c   = self.palette[4]   # green border on the info box of the best model
-        self.sep_c    = self.palette[5]   # orange shading for SEP events in the data overview plots
-        self.baseline_c = self.palette[5]    # MAE/MSE plots: baselines orange ...
-        self.champion_c = self.palette[1]    # ... champions blue
-        # Each event gets its own colour + marker (8 colours x 5 shapes = 40 styles for the 39 events),
-        # fixed by event number so an event looks the same in every plot.
-        self.event_markers = ['o', 's', '^', 'D', 'v']
-
-        # What "best" means for each metric and its per-event folder, from the one table in Analysis.metric_info
+        self.show = show
+        self.palette = list(self.PALETTE)
+        self.best_c = self.palette[4]
+        self.sep_c = self.palette[5]
+        self.baseline_c = self.palette[5]
+        self.champion_c = self.palette[1]
         metric_info = analysis.metric_info if analysis is not None else {}
         self.metric_best = {m: info['best'] for m, info in metric_info.items()}
-
-        # Metric histograms: one folder per metric, e.g. metrics_analysis/hists/phases/mae/
         self.metric_folders = {m: info['folder'] for m, info in metric_info.items()}
-        self.phase_folders  = {'phases': 'phases', 'nophases': 'no_phases'}
-        # Posner predicts flux in steps (bins), so its predicted peak/threshold often lands on the true one by
-        # construction and its lags are mostly exactly 0 even though it over-predicts. It can't win a lag metric.
-        self.lag_disqualified = {'posner'}
-        self.lag_note = ('posner is disqualified from the lag "best" counts:\n'
-                         'it over-predicts in steps, so its lags are\nmostly exactly 0 without forecasting well')
+
+    # ---------- shared helpers ----------
+
+    @staticmethod
+    def agu_panel_label(ax: matplotlib.axes.Axes, letter: str, x: float = -0.02, y: float = 1.02) -> None:
+        '''
+        arg1 ax: axes
+        arg2 letter: panel letter
+        arg3 x: horizontal position in axes fraction
+        arg4 y: vertical position in axes fraction
+        return: None; bold "(a)"-style label at the top left of the axes (AGU multipart figures)
+        source: none (utility)
+        '''
+        ax.text(x, y, f'({letter})', transform=ax.transAxes, ha='right', va='bottom', fontsize=8, weight='bold')
+
+    @staticmethod
+    def _save_paper_figure(fig: Figure, out_dir: str | Path, stem: str, png_dpi: int = 300) -> None:
+        '''
+        arg1 fig: figure to save and close
+        arg2 out_dir: output folder, created if missing
+        arg3 stem: file name without suffix
+        arg4 png_dpi: resolution of the PNG
+        return: None; writes <out_dir>/<stem>.png, then closes the figure
+        source: none (utility)
+        '''
+        import matplotlib.pyplot as plt
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out / f'{stem}.png', dpi=png_dpi)
+        plt.close(fig)
+
+    @staticmethod
+    def _first_legend_entries(axes: np.ndarray) -> tuple[list, list[str]]:
+        '''
+        arg1 axes: grid of axes
+        return: (handles, labels) of the first axes that has any, else two empty lists
+        source: none (utility)
+        '''
+        return next((ax.get_legend_handles_labels() for ax in axes.flat if ax.get_legend_handles_labels()[0]),
+                    ([], []))
+
+    @staticmethod
+    def _hide_spines(ax: matplotlib.axes.Axes, sides: tuple[str, ...] = ('top', 'right')) -> None:
+        '''
+        arg1 ax: axes
+        arg2 sides: spines to hide
+        return: None
+        source: none (utility)
+        '''
+        for side in sides:
+            ax.spines[side].set_visible(False)
+
+    @staticmethod
+    def _standard_error_and_bias(v: np.ndarray) -> tuple[float, float]:
+        '''
+        arg1 v: one value per dataset
+        return: (standard error with divisor B - 1, standard bias with divisor B), as Analysis computes them
+        source: Devore (2012), p. 252 (bootstrap standard error, as cited in Analysis.get_bootstrap_standard_error)
+        '''
+        squares = ((v - v.mean()) ** 2).sum()
+        return (np.sqrt(squares / (len(v) - 1)) if len(v) > 1 else np.nan), np.sqrt(squares / len(v))
+
+    def _models_present(self, present: set) -> list[str]:
+        '''
+        arg1 present: model names that have data
+        return: baselines first, then champions, in Analysis order, keeping only the present ones
+        source: none (utility)
+        '''
+        a = self.analysis
+        return [m for m in a.baseline_names + a.champion_names if m in present]
+
+    def _model_groups(self, present: set) -> list[list[str]]:
+        '''
+        arg1 present: model names that have data
+        return: the model groups below the persistence reference: empirical (posner), statistical
+                (linear regression), machine learning (champions); empty groups dropped
+        source: none (utility)
+        '''
+        groups = [[m] for m in ('posner', 'linearregression') if m in present]
+        groups.append([m for m in self.analysis.champion_names if m in present])
+        return [g for g in groups if g]
+
+    def _load_summary(self, prefix: str, name: str) -> pd.DataFrame:
+        '''
+        arg1 prefix: 'baseline' or 'champion'
+        arg2 name: summary CSV stem, e.g. 'mean_bootstrap_estimates'
+        return: that CSV of the current bootstrap mode, indexed by the mode's bootstrap keys
+        source: none (utility)
+        '''
+        return pd.read_csv(self.analysis.csv_path(prefix, name)).set_index(self.analysis.bootstrap_keys)
+
+    def _load_summaries(self, name: str) -> pd.DataFrame:
+        '''
+        arg1 name: summary CSV stem
+        return: baseline and champion versions of that CSV, concatenated
+        source: none (utility)
+        '''
+        return pd.concat([self._load_summary(prefix, name) for prefix in ('baseline', 'champion')])
+
+    def _info_box(self, best: bool) -> dict:
+        '''
+        arg1 best: True for the best model (thick green border)
+        return: bbox style of the wheat info box; transparency on the face only, so the border stays solid
+        source: none (utility)
+        '''
+        return dict(boxstyle='round', facecolor=to_rgba('wheat', 0.85), pad=0.5,
+                    edgecolor=self.best_c if best else 'gray', linewidth=3 if best else 1)
+
+    # ---------- Torres's per-run event plot ----------
 
     @staticmethod
     def plot_event_forecast(times_o2p: list, targets_o2p: dict, predictions_o2p: dict, electron_o2p: dict,
-                            electron_high_o2p: dict, path: str | None, event_number: int, display: bool = False) -> None:
-        # Torres's per-event plot, called from BaselineModel.evaluate for every run: actual vs predicted proton
-        # flux plus both electron channels, from 36 steps before onset to the peak, with the ln(10) line.
-        # Saved as <run folder>/event<N>.png.
+                            electron_high_o2p: dict, path: str | None, event_number: int,
+                            display: bool = False) -> None:
+        '''
+        arg1 times_o2p: timestamps from 36 steps before onset to the peak
+        arg2 targets_o2p: actual ln proton flux per timestamp
+        arg3 predictions_o2p: predicted ln proton flux per timestamp
+        arg4 electron_o2p: ln electron flux per timestamp
+        arg5 electron_high_o2p: ln high-energy electron flux per timestamp
+        arg6 path: run folder for event<N>.png, or None to not save
+        arg7 event_number: event number in the file name
+        arg8 display: show the figure
+        return: None; actual vs predicted protons plus both electron channels and the ln(10) line
+        source: none (utility); layout from Torres's original plot
+        '''
         import matplotlib.pyplot as plt
         fig, ax = plt.subplots()
         ax.set_ylabel('ln(Flux (/cc/s/sr))')
@@ -92,134 +238,30 @@ class PlotStuff:
         ax.plot(list(predictions_o2p.values()), '-r', label='Predicted proton')
         ax.plot(list(electron_o2p.values()), '-m', label='Electron')
         ax.plot(list(electron_high_o2p.values()), '-y', label='High-energy electron')
-        ax.plot([np.log(10)] * len(targets_o2p.values()), '--k')
-
-        # Set x-axis to timestamps
+        ax.plot([np.log(10)] * len(targets_o2p), '--k')
         diff = int(ax.get_xticks()[1] - ax.get_xticks()[0])
         time_labels = [time[time.index('T') + 1: time.index('.')] for time in times_o2p[::diff]]
-        if len(time_labels) == len(ax.get_xticks()) - 2:
-            ax.set_xticks(ax.get_xticks()[1:-1])
-        else:
-            ax.set_xticks(ax.get_xticks()[1:-2])
+        ax.set_xticks(ax.get_xticks()[1:-1] if len(time_labels) == len(ax.get_xticks()) - 2 else ax.get_xticks()[1:-2])
         ax.set_xticklabels(time_labels, rotation='vertical')
-
-        # Caption with date
-        date_start = times_o2p[0][:times_o2p[0].index('T')]
-        date_end = times_o2p[-1][:times_o2p[-1].index('T')]
-        if date_start != date_end:
-            ax.set_xlabel(f'Event from {date_start} to {date_end}')
-        else:
-            ax.set_xlabel(f'Event on {date_start}')
-
+        date_start, date_end = (times_o2p[i][:times_o2p[i].index('T')] for i in (0, -1))
+        ax.set_xlabel(f'Event from {date_start} to {date_end}' if date_start != date_end else f'Event on {date_start}')
         fig.legend(loc='upper left', fontsize='x-small', markerscale=0.5)
         fig.tight_layout()
         if path:
-            plt.savefig(f'{path}/event{event_number}.png')
-        if display:
-            plt.show()
-        plt.close()
-
-    @staticmethod
-    @matplotlib.rc_context(PAPER_RC)
-    def plot_lag_diagram(config: dict, event_timestamps: list, model: str = 'sin', phases: str = 'phases',
-                         dataset: int = 0, t: int = 6, run: int = 0, event: int = 1, x_max: int | None = 100,
-                         lag_at: int | None = 40,
-                         display: bool = False) -> None:
-        # Torres's lag/error diagram for one real event, from a run's saved predictions.txt (event is 1-based,
-        # as in results.txt). Saved in the paper figs (evaluation_criteria/equations) as lag_diagram_<model>_t+<T>_<phases>_dataset<N>_run<RR>_event<E>.png
-        import matplotlib.pyplot as plt
-        from lib.utils.events import test_targets
-        from lib.torres.stats import x_axis_error
-        from models.baseline_model import BaselineModel   # local: baseline_model imports PlotStuff
-
-        run_folder = (Path(config["admin"]["results_folder_path"]) / model / phases / f"dataset_{dataset}" /
-                      f"t+{t}" / f"{model}-{run:02d}")
-        data = pd.read_csv(Path(config["admin"]["data_folder_path"]) / f"data_{dataset}.csv")
-        targets = test_targets(data, t, config["data"]["train_split"])
-        predictions = dict(zip(targets.keys(), np.loadtxt(run_folder / "predictions.txt")))
-        scorer = BaselineModel(config)
-        onset, _, peak = scorer.test_events(event_timestamps, targets)[event - 1][:3]
-
-        # Window: 36 steps (3 h) of background before onset, up to the peak
-        times = list(targets.keys())
-        start = times[times.index(onset) - 36]
-        y_true = np.array(list(scorer.slice_dictionary_keys(targets, start, peak).values()))
-        y_pred = np.array(list(scorer.slice_dictionary_keys(predictions, start, peak).values()))
-        i_onset = 36
-
-        # Lag = shift with the lowest MAE over onset..peak (same as the O2P lag in results.txt)
-        lag = int(x_axis_error(y_true[i_onset:], y_pred[i_onset:], False))
-        x = np.arange(len(y_true))
-        y_shift = y_pred[lag:]
-
-        fig, ax = plt.subplots(figsize=(7, 5))
-        palette = PlotStuff().palette
-        true_c, pred_c, err_c, lag_c = palette[0], palette[7], palette[3], palette[4]
-        ax.plot(x, y_true, '-', color=true_c, label='actual proton')
-        ax.plot(x, y_pred, '-', color=pred_c, label='predicted proton')
-        ax.axhline(np.log(10), color='#0b0b0b', ls=':', lw=1, label='ln(10) threshold')
-        ax.plot(x[:len(y_shift)], y_shift, '--', color=pred_c, label='shifted pred. proton\nwith min. MAE')
-
-        # Error: largest vertical gap between actual and predicted after onset
-        i_err = i_onset + int(np.argmax(np.abs(y_true[i_onset:] - y_pred[i_onset:])))
-        ax.annotate('', xy=(i_err, y_pred[i_err]), xytext=(i_err, y_true[i_err]),
-                    arrowprops=dict(arrowstyle='<->', color=err_c, lw=0.8))
-        ax.text(i_err + 2, (y_true[i_err] + y_pred[i_err]) / 2, 'Error', color=err_c, va='center')
-
-        # Lag: horizontal arrow from the shifted curve to the predicted curve, starting at step lag_at
-        # (None = halfway up the rise)
-        mid = (y_true[i_onset] + y_true.max()) / 2
-        i_lag = lag_at if lag_at is not None else \
-            next((i for i in range(i_onset, len(y_shift)) if y_shift[i] >= mid), i_onset)
-        # +1 step on the predicted end so the arrowhead clears the red line instead of sitting on it
-        ax.annotate('', xy=(i_lag + lag + 1, y_shift[i_lag]), xytext=(i_lag, y_shift[i_lag]),
-                    arrowprops=dict(arrowstyle='<->', color=lag_c, lw=0.8))
-        ax.annotate('lag', xy=(i_lag + lag / 2, y_shift[i_lag]),
-                    xytext=(i_lag + lag + 15, y_shift[i_lag] - 1), color=lag_c,
-                    arrowprops=dict(arrowstyle='-', color=lag_c, lw=0.5))
-
-        ax.annotate('Onset', xy=(i_onset, y_true[i_onset]), xytext=(i_onset + 8, y_true[i_onset] - 0.4),
-                    arrowprops=dict(arrowstyle='-', lw=0.5))
-        if x_max is None or x_max >= len(x) - 1:
-            ax.text(len(x) - 1, y_true[-1], 'Peak', ha='right', va='bottom')
-        if x_max is not None:
-            ax.set_xlim(0, x_max)   # zoom on the rise so the lag arrow is visible (None = whole event)
-
-        ax.set_xlabel(f'Time (5-min steps from {start[:16]})')
-        ax.set_ylabel('ln(Flux)')
-        ax.set_title(f'{model} t+{t} ({phases}), dataset {dataset}, run {run:02d}, event {event}')
-        ax.legend(loc='upper left')
-        fig.tight_layout()
-        out_dir = Path(r'C:\Users\Lewis\Documents\SWLG-Paper\figs\evaluation\time_intensity_profile'
-                       r'\evaluation_criteria\equations')
-        out_dir.mkdir(parents=True, exist_ok=True)
-        fig.savefig(out_dir / f'lag_diagram_{model}_t+{t}_{phases}_dataset{dataset}_run{run:02d}_event{event}.png', dpi=150)
+            fig.savefig(f'{path}/event{event_number}.png')
         if display:
             plt.show()
         plt.close(fig)
 
-    def _event_style(self, event: int) -> dict:
-        return dict(color=self.palette[event % len(self.palette)],
-                    marker=self.event_markers[(event // len(self.palette)) % len(self.event_markers)])
-
-    def _event_title(self, e: str) -> str:
-        # e.g. "event 22 (onset 2001-01-28T17:07:27.264), in datasets 1, 3, 8"
-        a = self.analysis
-        datasets = sorted({int(ds.split('_')[1]) for t in a.times for ds, events in a.event_slices[t].items() if e in events})
-        return f"event {int(e[1:])} (onset {a.event_onsets[e]}), in datasets {', '.join(map(str, datasets))}"
-
-    def _event_label(self, event: int) -> str:
-        # e.g. "E22 2001-01-28" (1-based line number in event_timestamps.txt + onset date)
-        return f"E{event + 1} {self.analysis.event_onsets[event][:10]}"
-
-    def _info_box(self, best: bool) -> dict:
-        # Wheat box like the HW plots; a thick green border marks the best model.
-        # Transparency goes on the face only, so the border stays solid and the box stays readable over bars.
-        return dict(boxstyle='round', facecolor=to_rgba('wheat', 0.85), pad=0.5,
-                    edgecolor=self.best_c if best else 'gray', linewidth=3 if best else 1)
+    # ---------- per-dataset metric histograms ('event_avg' bootstrap mode) ----------
 
     def _best_models(self, means: pd.DataFrame, metric: str) -> dict:
-        # {(phases, t): best model_type} for one metric, comparing every model (baselines and champions).
+        '''
+        arg1 means: bootstrap means indexed by (model_type, phases, t)
+        arg2 metric: metric
+        return: {(phases, t): best model_type}, comparing baselines and champions together
+        source: none (utility)
+        '''
         rule = self.metric_best.get(metric, 'max')
         col = means[metric].dropna()
         score = {'max': -col, 'min': col, 'zero': col.abs()}[rule]
@@ -229,107 +271,92 @@ class PlotStuff:
                 best[(phases, t)] = model_type
         return best
 
-    def _load_summary(self, prefix: str, name: str) -> pd.DataFrame:
-        # Reads results/<metrics folder of the bootstrap mode>/{prefix}_{name}.csv, indexed by the mode's
-        # bootstrap keys: (model_type, phases, t) for 'event_avg', plus event for 'events'.
-        return pd.read_csv(self.analysis.csv_path(prefix, name)).set_index(self.analysis.bootstrap_keys)
+    def _draw_constant_panel(self, ax: matplotlib.axes.Axes, text: str, best: bool, fontsize: float | None = None) -> None:
+        '''
+        arg1 ax: axes
+        arg2 text: message shown instead of a histogram (no data, or every value identical)
+        arg3 best: green border on the info box
+        arg4 fontsize: text size, or None for the default
+        return: None; centred info box, no ticks
+        source: none (utility)
+        '''
+        ax.text(0.5, 0.5, text, ha='center', va='center', transform=ax.transAxes, fontsize=fontsize,
+                bbox=self._info_box(best))
+        ax.set_xticks([])
+        ax.set_yticks([])
 
-    def _plot_metric_histograms(self, data: tuple[pd.DataFrame], booklet_title: str, centered: bool) -> None:
-        # One PNG per (phases, metric): rows = models, columns = t+6 / t+12, saved next to that metric's per-event
-        # plots as metrics_analysis/hists/<phases|no_phases>/<metric>/events_avg.png (e.g. .../phases/mae/events_avg.png).
-        # It reads the CSVs in metrics_analysis/csv/<baseline|champion>/event_avg/.
-        # Each panel gets: mean line, dashed + shaded mean ± SE, a line at mean + SB, the 95% percentile CI,
-        # and an info box (green border = best model for that metric, horizon and phases).
-        # Mean, SE and SB come from the CSVs written by Analysis.get_mean_bootstrap_estimates,
-        # get_bootstrap_standard_error and get_bootstrap_standard_bias.
-        # centered=True means the data are diffs from the mean, so the mean is drawn at 0 (saved as events_avg_diffs.png).
-        a       = self.analysis
-        metrics = a.desired_results_metrics
-        times   = a.times
-        values  = pd.concat(data, ignore_index=True)
-        models  = [mt for mt in a.baseline_names + a.champion_names if mt in set(values['model_type'])]
-        means   = pd.concat([self._load_summary(prefix, 'mean_bootstrap_estimates') for prefix in ('baseline', 'champion')])
-        ses     = pd.concat([self._load_summary(prefix, 'bootstrap_standard_errors') for prefix in ('baseline', 'champion')])
-        sbs     = pd.concat([self._load_summary(prefix, 'bootstrap_standard_bias') for prefix in ('baseline', 'champion')])
-        # Best model per metric (green box), compared across baselines and champions together.
-        best    = {dm: self._best_models(means, dm) for dm in metrics}
-        groups  = {k: g for k, g in values.groupby(['model_type', 'phases', 't'])}
+    def _plot_metric_histograms(self, data: tuple[pd.DataFrame], booklet_title: str) -> None:
+        '''
+        arg1 data: (baseline, champion) per-dataset estimates
+        arg2 booklet_title: title of the booklet window
+        return: None; one PNG per (phases, metric), rows = models, columns = horizons, saved as
+                metrics_analysis/hists/<phases>/<metric>/events_avg.png; each panel: histogram, mean, mean ± SE
+                (shaded), mean + SB, 95 % percentile interval, info box (green = best model)
+        source: Devore (2012), p. 252 (bootstrap standard error); percentile interval: UNVERIFIED —
+                Efron & Tibshirani (1993), An Introduction to the Bootstrap
+        '''
+        a = self.analysis
+        values = pd.concat(data, ignore_index=True)
+        models = self._models_present(set(values['model_type']))
+        means = self._load_summaries('mean_bootstrap_estimates')
+        ses = self._load_summaries('bootstrap_standard_errors')
+        sbs = self._load_summaries('bootstrap_standard_bias')
+        best = {dm: self._best_models(means, dm) for dm in a.desired_results_metrics}
+        groups = {k: g for k, g in values.groupby(['model_type', 'phases', 't'])}
         bar_c, mean_c, se_c, sb_c, ci_c = self.palette[:5]
-
         pages = []
         for phases in a.phases:
-            for dm in metrics:
-                name = self.metric_folders.get(dm, dm.lower().replace(' ', '_'))
-                out_dir = a.results_folder / a.hists_folder / self.phase_folders[phases] / name
+            for dm in a.desired_results_metrics:
+                out_dir = (a.results_folder / a.hists_folder / self.PHASE_FOLDERS[phases]
+                           / self.metric_folders.get(dm, dm.lower().replace(' ', '_')))
                 out_dir.mkdir(parents=True, exist_ok=True)
-                # Plain Figure (not plt.subplots) so pyplot doesn't open its own window.
                 fig = Figure(figsize=(12, 3 * len(models)), dpi=100)
-                axes = fig.subplots(len(models), len(times), squeeze=False)
-                # Train Time is stored in seconds (see Analysis.pull_metrics_from_results_file).
+                axes = fig.subplots(len(models), len(a.times), squeeze=False)
                 unit = ' (s)' if dm == 'Train Time' else ''
                 fig.suptitle(f'{phases}: {dm}{unit}, one value per dataset (average over its events)')
-
                 for row, model_type in enumerate(models):
-                    for col, t in enumerate(times):
+                    for col, t in enumerate(a.times):
                         ax = axes[row, col]
                         key = (model_type, phases, t)
-                        g = groups.get(key)
-                        v = g[dm].dropna() if g is not None else pd.Series(dtype=float)
+                        v = groups[key][dm].dropna() if key in groups else pd.Series(dtype=float)
                         ax.set_title(f'{model_type}, {t} (n={len(v)})', fontsize=10)
                         ax.set_ylabel('count')
                         is_best = best[dm].get((phases, t)) == model_type
-
-                        # Every value identical (e.g. persistence train time): nothing to bin.
                         if v.nunique() <= 1:
-                            ax.text(0.5, 0.5, f'all values = {v.iloc[0]:.3f}' if len(v) else 'no data',
-                                    ha='center', va='center', transform=ax.transAxes,
-                                    bbox=self._info_box(is_best and len(v) > 0))
-                            ax.set_xticks([])
-                            ax.set_yticks([])
+                            self._draw_constant_panel(ax, f'all values = {v.iloc[0]:.3f}' if len(v) else 'no data',
+                                                      is_best and len(v) > 0)
                             continue
-
-                        # numpy's 'auto' bin count, but never fewer than 4 bins.
-                        n_bins = max(4, len(np.histogram_bin_edges(v, bins='auto')) - 1)
-                        ax.hist(v, bins=n_bins, color=bar_c, edgecolor='white')
-
-                        mean = 0.0 if centered else means.loc[key, dm]
-                        se = ses.loc[key, dm]
-                        sb = sbs.loc[key, dm]
-                        # 95% percentile CI: 2.5th / 97.5th percentiles of the values.
+                        ax.hist(v, bins=max(4, len(np.histogram_bin_edges(v, bins='auto')) - 1), color=bar_c,
+                                edgecolor='white')
+                        mean, se, sb = means.loc[key, dm], ses.loc[key, dm], sbs.loc[key, dm]
                         ci_lo, ci_hi = np.percentile(v, [2.5, 97.5])
-
                         top = ax.get_ylim()[1]
                         ax.axvspan(mean - se, mean + se, color=se_c, alpha=0.15, zorder=0)
-                        ax.vlines([mean - se, mean + se], 0, top, colors=se_c, linestyles='--', linewidth=2, label='mean ± SE')
+                        ax.vlines([mean - se, mean + se], 0, top, colors=se_c, linestyles='--', linewidth=2,
+                                  label='mean ± SE')
                         ax.vlines(mean, 0, top, colors=mean_c, linestyles='--', linewidth=2, label='mean')
                         ax.vlines(mean + sb, 0, top, colors=sb_c, linewidth=2, label='mean + SB')
-                        ax.vlines([ci_lo, ci_hi], 0, top, colors=ci_c, linestyles=':', linewidth=2.5, label='95% CI (percentile)')
+                        ax.vlines([ci_lo, ci_hi], 0, top, colors=ci_c, linestyles=':', linewidth=2.5,
+                                  label='95% CI (percentile)')
                         ax.set_ylim(0, top)
-
-                        # Same info box as the other plots; green border = best mean for this metric.
-                        text = (f"mean = {mean:.3f}\n"
-                                f"SE = {se:.3f}\n"
-                                f"SB = {sb:.3f}\n"
-                                f"95% CI: ({ci_lo:.3f}, {ci_hi:.3f})")
-                        ax.text(0.97, 0.95, text, fontsize=8, ha='right', va='top', transform=ax.transAxes,
-                                bbox=self._info_box(is_best))
-
-                # One shared legend per page instead of one in every panel.
-                handles, labels = next((ax.get_legend_handles_labels() for ax in axes.flat
-                                        if ax.get_legend_handles_labels()[0]), ([], []))
-                fig.legend(handles, labels, loc='upper right', ncol=4)
+                        ax.text(0.97, 0.95, f'mean = {mean:.3f}\nSE = {se:.3f}\nSB = {sb:.3f}\n'
+                                f'95% CI: ({ci_lo:.3f}, {ci_hi:.3f})', fontsize=8, ha='right', va='top',
+                                transform=ax.transAxes, bbox=self._info_box(is_best))
+                fig.legend(*self._first_legend_entries(axes), loc='upper right', ncol=4)
                 fig.tight_layout(rect=(0, 0, 1, 0.97))
-                fig.savefig(out_dir / f"events_avg{'_diffs' if centered else ''}.png", dpi=120)
+                fig.savefig(out_dir / 'events_avg.png', dpi=120)
                 pages.append((f'{phases}, {dm}', fig))
-
         if self.show:
             self._show_booklet(pages, booklet_title)
 
     def _show_booklet(self, pages: list[tuple[str, Figure]], booklet_title: str) -> None:
-        # One scrollable window with Prev/Next buttons (or Left/Right arrow keys) to flip pages.
-        # Blocks until the window is closed.
+        '''
+        arg1 pages: (title, figure) per page
+        arg2 booklet_title: window title
+        return: None; one scrollable window with Prev/Next buttons (or Left/Right keys); blocks until closed
+        source: none (utility)
+        '''
         root = tk.Tk()
-
         nav = tk.Frame(root)
         nav.pack(side='top', fill='x')
         prev_btn = tk.Button(nav, text='◀ Prev', width=10)
@@ -338,7 +365,6 @@ class PlotStuff:
         prev_btn.pack(side='left', padx=5, pady=5)
         next_btn.pack(side='right', padx=5, pady=5)
         page_label.pack(side='top', pady=5)
-
         body = tk.Frame(root)
         body.pack(side='top', fill='both', expand=True)
         canvas = tk.Canvas(body)
@@ -346,13 +372,16 @@ class PlotStuff:
         canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side='right', fill='y')
         canvas.pack(side='left', fill='both', expand=True)
-
         frame = tk.Frame(canvas)
         canvas.create_window((0, 0), window=frame, anchor='nw')
-
         state = {'i': 0}
 
         def show(i: int) -> None:
+            '''
+            arg1 i: page index (wraps around)
+            return: None; draws that page into the window
+            source: none (utility)
+            '''
             state['i'] = i % len(pages)
             title, fig = pages[state['i']]
             for child in frame.winfo_children():
@@ -372,216 +401,74 @@ class PlotStuff:
         root.bind('<Left>', lambda e: show(state['i'] - 1))
         root.bind('<Right>', lambda e: show(state['i'] + 1))
         canvas.bind_all('<MouseWheel>', lambda e: canvas.yview_scroll(int(-e.delta / 120), 'units'))
-
         show(0)
-
-        # Window fits the figure's width; height is capped at 90% of the screen.
         width = frame.winfo_reqwidth() + scrollbar.winfo_reqwidth()
         height = min(frame.winfo_reqheight() + nav.winfo_reqheight(), int(root.winfo_screenheight() * 0.9))
         root.geometry(f'{width}x{height}+0+0')
-
         root.protocol('WM_DELETE_WINDOW', lambda: (root.quit(), root.destroy()))
         root.mainloop()
 
-    # estimator names the statistic used (e.g. 'mean', 'median'); it goes into the
-    # booklet title and the PNG filenames, e.g. bootstrap_mean_estimates_posner_phases.png
-    def plot_mean_estimates(self, mean_estimate_data: tuple[pd.DataFrame], estimator: str = 'mean')-> None:
-        self._plot_metric_histograms(mean_estimate_data, booklet_title=f'Bootstrap {estimator} estimates', centered=False)
-
-    # ---------- true vs predicted ----------
-
-    def _true_vs_pred_stats(self, pred_data: tuple[dict], mt: str, t: str, p: str) -> dict | None:
-        # Pools every dataset for one (model, horizon, phases): the points are each dataset's
-        # run-mean prediction vs its true protons, and every regression value is the bootstrap
-        # mean across all datasets and runs. Returns None if the model has no data for this key.
-        record = next((d for d in pred_data if p in d['data'].get(mt, {}).get(t, {})), None)
-        if record is None:
-            return None
-        datasets = sorted(record['data'][mt][t][p], key=lambda ds: int(ds.split('_')[1]))
-
-        def pooled_mean(name, idx=None):
-            vals = [record[name][mt][t][p][ds] for ds in datasets]
-            if idx is not None:
-                vals = [v[idx] for v in vals]
-            return float(np.mean(np.concatenate([np.ravel(v) for v in vals])))
-
-        x = np.concatenate([record['data'][mt][t][p][ds].mean(axis=1) for ds in datasets])
-        y = np.concatenate([self.analysis.true_protons[t][int(ds.split('_')[1])] for ds in datasets])
-
-        # Which event each point belongs to, and each event's R^2 averaged over every dataset and run it appears in
-        point_event = np.concatenate([self.analysis.event_ids[t][int(ds.split('_')[1])] for ds in datasets])
-        r2_by_event = {}
-        for ds in datasets:
-            ids = np.unique(self.analysis.event_ids[t][int(ds.split('_')[1])])
-            for e, row in zip(ids, record['event_r2'][mt][t][p][ds]):     # rows follow np.unique(ids)
-                r2_by_event.setdefault(int(e), []).append(row)
-        event_r2 = {e: float(np.nanmean(np.concatenate(rows))) if np.isfinite(np.concatenate(rows)).any() else np.nan
-                    for e, rows in r2_by_event.items()}
-
-        s = {name: pooled_mean(name) for name in ('b0', 'b1', 'b1_std_err', 'b0_std_err', 'mean', 'ssx', 's2', 't_crit', 'r2', 'r2_event_mean')}
-        s['ci_b1'] = (pooled_mean('ci', 0), pooled_mean('ci', 1))
-        s['ci_b0'] = (pooled_mean('ci_b0', 0), pooled_mean('ci_b0', 1))
-
-        # PI lines share the fit's slope; their intercepts are b0 -/+ t*s (the 1/n and
-        # (x - mean)^2 / ssx terms are tiny with ~117k points, but the exact formula is used for coverage).
-        half = s['t_crit'] * np.sqrt(s['s2'])
-        s['pi_b0'] = (s['b0'] - half, s['b0'] + half)
-        pi_lo, pi_hi = self.analysis.get_prediction_predictions_intervals(
-            x, s['mean'], s['ssx'], s['s2'], s['t_crit'], s['b0'], s['b1'])
-        s['pi_cover'] = float(np.mean((y >= pi_lo) & (y <= pi_hi)))
-        s['x'], s['y'], s['point_event'], s['event_r2'] = x, y, point_event, event_r2
-        return s
-
-    def _draw_true_vs_pred(self, ax, s: dict, title: str, fontsize: int = 10, best: bool = False) -> None:
-        point_c, fit_c, ci_c, pi_c = self.palette[1], self.palette[0], self.palette[3], self.palette[7]
-        x, y = s['x'], s['y']
-        xs = np.linspace(x.min(), x.max(), 200)
-
-        if 'point_event' in s:
-            # One colour + marker per event (see the figure legend for which is which and each event's R^2)
-            for e in np.unique(s['point_event']):
-                in_event = s['point_event'] == e
-                style = self._event_style(int(e))
-                ax.scatter(x[in_event], y[in_event], s=10, alpha=0.5, color=style['color'], marker=style['marker'],
-                           linewidths=0, rasterized=True)
-        else:
-            ax.scatter(x, y, s=10, alpha=0.5, color=point_c, linewidths=0, rasterized=True)
-        ax.plot(xs, s['b1'] * xs + s['b0'], color=fit_c, linewidth=2, label='fit')
-        ax.plot(xs, s['ci_b1'][0] * xs + s['b0'], '--', color=ci_c, linewidth=1.5, label=r'95% CI $\beta_1$')
-        ax.plot(xs, s['ci_b1'][1] * xs + s['b0'], '--', color=ci_c, linewidth=1.5)
-        pi_lo, pi_hi = self.analysis.get_prediction_predictions_intervals(
-            xs, s['mean'], s['ssx'], s['s2'], s['t_crit'], s['b0'], s['b1'])
-        ax.plot(xs, pi_lo, ':', color=pi_c, linewidth=2, label='95% PI')
-        ax.plot(xs, pi_hi, ':', color=pi_c, linewidth=2)
-
-        text = (fr"$\beta_1$ = {s['b1']:.3f}, $\beta_0$ = {s['b0']:.3f}" "\n"
-                fr"SE $\beta_1$ = {s['b1_std_err']:.3f}, SE $\beta_0$ = {s['b0_std_err']:.3f}" "\n"
-                fr"CI $\beta_1$: ({s['ci_b1'][0]:.3f}, {s['ci_b1'][1]:.3f})" "\n"
-                fr"CI $\beta_0$: ({s['ci_b0'][0]:.3f}, {s['ci_b0'][1]:.3f})" "\n"
-                fr"PI $\beta_1$ = {s['b1']:.3f}, PI $\beta_0$: ({s['pi_b0'][0]:.3f}, {s['pi_b0'][1]:.3f})" "\n"
-                fr"within PI: {100 * s['pi_cover']:.3f}%" "\n"
-                + (fr"$R^2$ (pooled) = {s['r2']:.3f}" "\n" fr"$R^2$ (per-event mean) = {s['r2_event_mean']:.3f}"
-                   if 'r2_event_mean' in s else fr"$R^2$ = {s['r2']:.3f}"))
-        ax.text(0.03, 0.97, text, fontsize=fontsize, verticalalignment='top', transform=ax.transAxes,
-                bbox=self._info_box(best))
-        ax.set_title(title)
-        ax.set_xlabel('predicted proton (mean of runs)')
-        ax.set_ylabel('true proton')
-        ax.legend(loc='lower right', fontsize=fontsize)
-
-    def _event_legend(self, fig, events: list[int], labels: dict, title: str, fontsize: int, ncol: int = 1,
-                      x: float = 0.8) -> None:
-        # One shared legend per figure: marker + colour per event, with the given text per event.
-        # Its left edge sits at x (figure fraction), right where the panels end.
-        handles = [Line2D([], [], linestyle='', markersize=8, **self._event_style(e)) for e in events]
-        fig.legend(handles, [labels[e] for e in events], loc='center left', bbox_to_anchor=(x, 0.5),
-                   fontsize=fontsize, title=title, title_fontsize=fontsize, ncol=ncol, frameon=False)
-
-    def _true_vs_pred_models(self, pred_data: tuple[dict]) -> list[str]:
-        # Baselines first, then champions, in the order Analysis lists them; only models with data.
-        present = {mt for d in pred_data for mt in d['data']}
-        return [mt for mt in self.analysis.baseline_names + self.analysis.champion_names if mt in present]
-
-    def _all_true_vs_pred_stats(self, pred_data: tuple[dict]) -> tuple[dict, dict]:
-        # Stats for every (model, t, phases), plus {(t, phases): model with the highest R^2}.
-        stats = {(mt, t, p): self._true_vs_pred_stats(pred_data, mt, t, p)
-                 for mt in self._true_vs_pred_models(pred_data)
-                 for t in self.analysis.times for p in self.analysis.phases}
-        best_r2 = {}
-        for (mt, t, p), s in stats.items():
-            if s is None or np.isnan(s['r2']):
-                continue
-            if (t, p) not in best_r2 or s['r2'] > stats[(best_r2[(t, p)], t, p)]['r2']:
-                best_r2[(t, p)] = mt
-        return stats, best_r2
-
-    def plot_true_vs_pred(self, pred_data: tuple[dict]) -> None:
-        # One PNG per (model, phases): left t+6, right t+12.
-        # Saved as results/true_vs_pred/bootstrap_mean_estimates_{model}_{phases}.png
-        out_dir = self.analysis.results_folder / 'true_vs_pred'
-        out_dir.mkdir(parents=True, exist_ok=True)
-        times = self.analysis.times
-        stats, best_r2 = self._all_true_vs_pred_stats(pred_data)
-        for mt in self._true_vs_pred_models(pred_data):
-            for p in self.analysis.phases:
-                fig = Figure(figsize=(18, 7.5), dpi=100)
-                axes = fig.subplots(1, len(times), squeeze=False)[0]
-                fig.suptitle(f'{mt}, {p}: true vs predicted, event windows onset to peak (bootstrap mean estimates)')
-                for ax, t in zip(axes, times):
-                    s = stats[(mt, t, p)]
-                    if s is None:
-                        ax.text(0.5, 0.5, 'no data', ha='center', va='center', transform=ax.transAxes)
-                        ax.set_title(t)
-                        continue
-                    # green box: best R^2 of all models for this horizon and phases setting
-                    self._draw_true_vs_pred(ax, s, title=t, best=best_r2.get((t, p)) == mt)
-
-                # Legend: every event in either panel, with its R^2 at each horizon (- = not in that test split)
-                per_t = {t: (stats[(mt, t, p)] or {}).get('event_r2', {}) for t in times}
-                events = sorted(set().union(*per_t.values()))
-                labels = {e: self._event_label(e) + ': ' + ' / '.join(
-                              f"{per_t[t][e]:.3f}" if e in per_t[t] and np.isfinite(per_t[t][e]) else '-' for t in times)
-                          for e in events}
-                right = 0.66 if len(events) > 22 else 0.8      # two legend columns need more room
-                self._event_legend(fig, events, labels, title=r'event: $R^2$ ' + ' / '.join(times),
-                                   fontsize=9, ncol=2 if len(events) > 22 else 1, x=right + 0.005)
-                fig.tight_layout(rect=(0, 0, right, 0.96))
-                fig.savefig(out_dir / f'bootstrap_mean_estimates_{mt}_{p}.png', dpi=150)
-
-    def plot_true_vs_pred_all_models(self, pred_data: tuple[dict]) -> None:
-        # Experiment: every model in one figure per phases, rows = models, columns = t+6 / t+12.
-        # Saved as results/true_vs_pred/all_models_{phases}.png
-        out_dir = self.analysis.results_folder / 'true_vs_pred'
-        out_dir.mkdir(parents=True, exist_ok=True)
-        times = self.analysis.times
-        models = self._true_vs_pred_models(pred_data)
-        stats, best_r2 = self._all_true_vs_pred_stats(pred_data)
-        for p in self.analysis.phases:
-            fig = Figure(figsize=(17, 6 * len(models)), dpi=100)
-            axes = fig.subplots(len(models), len(times), squeeze=False)
-            fig.suptitle(f'All models, {p}: true vs predicted, event windows onset to peak (bootstrap mean estimates)',
-                         y=1 - 0.15 / (6 * len(models)))   # pin to the top edge of this very tall figure
-            for row, mt in enumerate(models):
-                for col, t in enumerate(times):
-                    ax = axes[row, col]
-                    s = stats[(mt, t, p)]
-                    if s is None:
-                        ax.text(0.5, 0.5, 'no data', ha='center', va='center', transform=ax.transAxes)
-                        ax.set_title(f'{mt}, {t}')
-                        continue
-                    # green box: best R^2 in this column
-                    self._draw_true_vs_pred(ax, s, title=f'{mt}, {t}', fontsize=9, best=best_r2.get((t, p)) == mt)
-            events = sorted({int(e) for s in stats.values() if s is not None for e in s['event_r2']})
-            self._event_legend(fig, events, {e: self._event_label(e) for e in events}, title='event', fontsize=11,
-                               x=0.875)
-            fig.tight_layout(rect=(0, 0, 0.87, 1 - 0.6 / (6 * len(models))))   # right: event legend; top: suptitle
-            fig.savefig(out_dir / f'all_models_{p}.png', dpi=100)
+    def plot_mean_estimates(self, mean_estimate_data: tuple[pd.DataFrame], estimator: str = 'mean') -> None:
+        '''
+        arg1 mean_estimate_data: (baseline, champion) per-dataset estimates
+        arg2 estimator: statistic name for the booklet title, e.g. 'mean'
+        return: None; see _plot_metric_histograms
+        source: none (utility)
+        '''
+        self._plot_metric_histograms(mean_estimate_data, booklet_title=f'Bootstrap {estimator} estimates')
 
     # ---------- true vs predicted, one figure per event ----------
 
+    def _true_vs_pred_models(self, pred_data: tuple[dict]) -> list[str]:
+        '''
+        arg1 pred_data: prediction database (baseline, champion)
+        return: models with predictions, baselines first, in Analysis order
+        source: none (utility)
+        '''
+        return self._models_present({mt for d in pred_data for mt in d['data']})
+
+    @staticmethod
+    def _pooled_mean(record: dict, name: str, key: tuple[str, str, str], datasets: list[str], event: str,
+                     idx: int | None = None) -> float:
+        '''
+        arg1 record: prediction-database entry holding the model
+        arg2 name: statistic stored in the record, e.g. 'b1'
+        arg3 key: (model, horizon, phases)
+        arg4 datasets: datasets the event appears in
+        arg5 event: event id, e.g. 'e22'
+        arg6 idx: element of a stored pair (0 lower, 1 upper), or None
+        return: mean of that statistic over every dataset and run
+        source: none (utility)
+        '''
+        mt, t, p = key
+        vals = [record[name][mt][t][p][ds][event] for ds in datasets]
+        vals = vals if idx is None else [v[idx] for v in vals]
+        return float(np.mean(np.concatenate([np.ravel(v) for v in vals])))
+
     def _event_true_vs_pred_stats(self, pred_data: tuple[dict], mt: str, t: str, p: str, e: str) -> dict | None:
-        # One event for one (model, horizon, phases). The event appears in 1-5 datasets; the points are
-        # each of those datasets' run-mean predictions vs the event's true protons, and every value in the
-        # box is the bootstrap mean across those datasets and all runs. None if the model never saw it in test.
+        '''
+        arg1 pred_data: prediction database (baseline, champion)
+        arg2 mt: model
+        arg3 t: horizon
+        arg4 p: phases
+        arg5 e: event id
+        return: regression statistics of true vs run-mean predicted protons for one event, pooled over the
+                1-5 datasets it appears in (bootstrap means over datasets and runs); None if never in a test split
+        source: Devore (2012), Ch. 12 (simple linear regression, CI and PI); pages UNVERIFIED
+        '''
         record = next((d for d in pred_data if p in d['data'].get(mt, {}).get(t, {})), None)
         if record is None:
             return None
         datasets = [ds for ds, events in record['data'][mt][t][p].items() if e in events]
         if not datasets:
             return None
-
-        def pooled_mean(name, idx=None):
-            vals = [record[name][mt][t][p][ds][e] for ds in datasets]
-            if idx is not None:
-                vals = [v[idx] for v in vals]
-            return float(np.mean(np.concatenate([np.ravel(v) for v in vals])))
-
+        key = (mt, t, p)
         x = np.concatenate([record['data'][mt][t][p][ds][e].mean(axis=1) for ds in datasets])
         y = np.concatenate([self.analysis.true_protons[t][ds][e] for ds in datasets])
-
-        s = {name: pooled_mean(name) for name in ('b0', 'b1', 'b1_std_err', 'b0_std_err', 'mean', 'ssx', 's2', 't_crit', 'r2')}
-        s['ci_b1'] = (pooled_mean('ci', 0), pooled_mean('ci', 1))
-        s['ci_b0'] = (pooled_mean('ci_b0', 0), pooled_mean('ci_b0', 1))
+        s = {name: self._pooled_mean(record, name, key, datasets, e)
+             for name in ('b0', 'b1', 'b1_std_err', 'b0_std_err', 'mean', 'ssx', 's2', 't_crit', 'r2')}
+        s['ci_b1'] = tuple(self._pooled_mean(record, 'ci', key, datasets, e, i) for i in (0, 1))
+        s['ci_b0'] = tuple(self._pooled_mean(record, 'ci_b0', key, datasets, e, i) for i in (0, 1))
         half = s['t_crit'] * np.sqrt(s['s2'])
         s['pi_b0'] = (s['b0'] - half, s['b0'] + half)
         pi_lo, pi_hi = self.analysis.get_prediction_predictions_intervals(
@@ -590,37 +477,87 @@ class PlotStuff:
         s['x'], s['y'], s['n_datasets'] = x, y, len(datasets)
         return s
 
-    def plot_true_vs_pred_events(self, pred_data: tuple[dict]) -> None:
-        # One PNG per (event, phases): rows = models, columns = t+6 / t+12.
-        # Saved as results/true_vs_pred/phases/event_22.png and results/true_vs_pred/no_phases/...
-        # Green box = best R^2 of all models in that column. Events never in a test split are skipped.
-        times = self.analysis.times
-        models = self._true_vs_pred_models(pred_data)
-        events = sorted({e for t in times for ds in self.analysis.event_slices[t] for e in self.analysis.event_slices[t][ds]},
-                        key=lambda e: int(e[1:]))
-        folders = {'phases': 'phases', 'nophases': 'no_phases'}
+    def _draw_true_vs_pred(self, ax: matplotlib.axes.Axes, s: dict, title: str, fontsize: int = 10,
+                           best: bool = False) -> None:
+        '''
+        arg1 ax: axes
+        arg2 s: output of _event_true_vs_pred_stats
+        arg3 title: panel title
+        arg4 fontsize: size of the info box and legend text
+        arg5 best: green border on the info box
+        return: None; scatter, fitted line, 95 % CI lines of the slope, 95 % prediction interval, info box
+        source: Devore (2012), Ch. 12 (simple linear regression, CI and PI); pages UNVERIFIED
+        '''
+        point_c, fit_c, ci_c, pi_c = self.palette[1], self.palette[0], self.palette[3], self.palette[7]
+        x, y = s['x'], s['y']
+        xs = np.linspace(x.min(), x.max(), 200)
+        ax.scatter(x, y, s=10, alpha=0.5, color=point_c, linewidths=0, rasterized=True)
+        ax.plot(xs, s['b1'] * xs + s['b0'], color=fit_c, linewidth=2, label='fit')
+        ax.plot(xs, s['ci_b1'][0] * xs + s['b0'], '--', color=ci_c, linewidth=1.5, label=r'95% CI $\beta_1$')
+        ax.plot(xs, s['ci_b1'][1] * xs + s['b0'], '--', color=ci_c, linewidth=1.5)
+        pi_lo, pi_hi = self.analysis.get_prediction_predictions_intervals(
+            xs, s['mean'], s['ssx'], s['s2'], s['t_crit'], s['b0'], s['b1'])
+        ax.plot(xs, pi_lo, ':', color=pi_c, linewidth=2, label='95% PI')
+        ax.plot(xs, pi_hi, ':', color=pi_c, linewidth=2)
+        text = (fr"$\beta_1$ = {s['b1']:.3f}, $\beta_0$ = {s['b0']:.3f}" "\n"
+                fr"SE $\beta_1$ = {s['b1_std_err']:.3f}, SE $\beta_0$ = {s['b0_std_err']:.3f}" "\n"
+                fr"CI $\beta_1$: ({s['ci_b1'][0]:.3f}, {s['ci_b1'][1]:.3f})" "\n"
+                fr"CI $\beta_0$: ({s['ci_b0'][0]:.3f}, {s['ci_b0'][1]:.3f})" "\n"
+                fr"PI $\beta_1$ = {s['b1']:.3f}, PI $\beta_0$: ({s['pi_b0'][0]:.3f}, {s['pi_b0'][1]:.3f})" "\n"
+                fr"within PI: {100 * s['pi_cover']:.3f}%" "\n"
+                fr"$R^2$ = {s['r2']:.3f}")
+        ax.text(0.03, 0.97, text, fontsize=fontsize, verticalalignment='top', transform=ax.transAxes,
+                bbox=self._info_box(best))
+        ax.set_title(title)
+        ax.set_xlabel('predicted proton (mean of runs)')
+        ax.set_ylabel('true proton')
+        ax.legend(loc='lower right', fontsize=fontsize)
 
-        for p in self.analysis.phases:
-            out_dir = self.analysis.results_folder / 'true_vs_pred' / folders[p]
+    def _event_title(self, e: str) -> str:
+        '''
+        arg1 e: event id, e.g. 'e22'
+        return: e.g. "event 22 (onset 2001-01-28T17:07:27.264), in datasets 1, 3, 8"
+        source: none (utility)
+        '''
+        a = self.analysis
+        datasets = sorted({int(ds.split('_')[1]) for t in a.times for ds, events in a.event_slices[t].items()
+                           if e in events})
+        return f"event {int(e[1:])} (onset {a.event_onsets[e]}), in datasets {', '.join(map(str, datasets))}"
+
+    def plot_true_vs_pred_events(self, pred_data: tuple[dict]) -> None:
+        '''
+        arg1 pred_data: prediction database (baseline, champion)
+        return: None; one PNG per (event, phases), rows = models, columns = horizons, saved as
+                results/true_vs_pred/<phases>/event_NN.png (green box = best R^2 in that column), plus
+                best_model_counts.png; events never in a test split are skipped
+        source: none (utility)
+        '''
+        a = self.analysis
+        models = self._true_vs_pred_models(pred_data)
+        events = sorted({e for t in a.times for ds in a.event_slices[t] for e in a.event_slices[t][ds]},
+                        key=lambda e: int(e[1:]))
+        for p in a.phases:
+            out_dir = a.results_folder / 'true_vs_pred' / self.PHASE_FOLDERS[p]
             out_dir.mkdir(parents=True, exist_ok=True)
-            wins = {t: {mt: 0 for mt in models} for t in times}   # events each model predicted best, per horizon
+            wins = {t: {mt: 0 for mt in models} for t in a.times}
             for e in events:
-                stats = {(mt, t): self._event_true_vs_pred_stats(pred_data, mt, t, p, e) for mt in models for t in times}
+                stats_ = {(mt, t): self._event_true_vs_pred_stats(pred_data, mt, t, p, e)
+                          for mt in models for t in a.times}
                 best_r2 = {}
-                for (mt, t), st in stats.items():
-                    if st is not None and np.isfinite(st['r2']) and (t not in best_r2 or st['r2'] > stats[(best_r2[t], t)]['r2']):
+                for (mt, t), st in stats_.items():
+                    if st is not None and np.isfinite(st['r2']) and (t not in best_r2
+                                                                     or st['r2'] > stats_[(best_r2[t], t)]['r2']):
                         best_r2[t] = mt
                 for t, mt in best_r2.items():
                     wins[t][mt] += 1
-
                 fig = Figure(figsize=(14, 6 * len(models)), dpi=100)
-                axes = fig.subplots(len(models), len(times), squeeze=False)
+                axes = fig.subplots(len(models), len(a.times), squeeze=False)
                 fig.suptitle(f'{self._event_title(e)}\n{p}: true vs predicted, onset to peak',
                              y=1 - 0.15 / (6 * len(models)))
                 for row, mt in enumerate(models):
-                    for col, t in enumerate(times):
+                    for col, t in enumerate(a.times):
                         ax = axes[row, col]
-                        st = stats[(mt, t)]
+                        st = stats_[(mt, t)]
                         if st is None:
                             ax.text(0.5, 0.5, 'no data', ha='center', va='center', transform=ax.transAxes)
                             ax.set_title(f'{mt}, {t}')
@@ -628,30 +565,46 @@ class PlotStuff:
                         self._draw_true_vs_pred(ax, st, title=f"{mt}, {t} ({st['n_datasets']} datasets)",
                                                 fontsize=9, best=best_r2.get(t) == mt)
                 fig.tight_layout(rect=(0, 0, 1, 1 - 0.6 / (6 * len(models))))
-                fig.savefig(out_dir / f'event_{int(e[1:]):02d}.png', dpi=100)   # e.g. event_07.png; date is in the title
-
+                fig.savefig(out_dir / f'event_{int(e[1:]):02d}.png', dpi=100)
             self._plot_best_model_counts(wins, p, len(events), out_dir / 'best_model_counts.png')
 
-    def _plot_best_model_counts(self, wins: dict, phases: str, n_events: int, path) -> None:
-        # Grouped bars: for each model, how many events it had the best R^2 on (the green box), t+6 vs t+12.
+    def _draw_win_bars(self, ax: matplotlib.axes.Axes, wins: dict, models: list[str]) -> None:
+        '''
+        arg1 ax: axes
+        arg2 wins: {horizon: {model: number of events won}}
+        arg3 models: models to show, in order
+        return: None; grouped bars (first horizon navy, last orange) with their counts on top, light y grid
+        source: none (utility)
+        '''
         times = list(wins)
-        models = list(wins[times[0]])
-        colors = {times[0]: self.palette[0], times[-1]: self.palette[5]}   # navy / orange, one per horizon
+        colors = {times[0]: self.palette[0], times[-1]: self.palette[5]}
         width = 0.8 / len(times)
-
-        fig = Figure(figsize=(10, 5), dpi=100)
-        ax = fig.subplots()
         x = np.arange(len(models))
         for i, t in enumerate(times):
             counts = [wins[t][mt] for mt in models]
             bars = ax.bar(x + (i - (len(times) - 1) / 2) * width, counts, width * 0.95, color=colors[t], label=t)
             ax.bar_label(bars, labels=[str(c) if c else '' for c in counts], padding=2, fontsize=9)
         ax.set_xticks(x, models)
-        ax.set_ylabel('events with the best $R^2$')
-        ax.set_title(f'{phases}: which model predicted each event best (highest $R^2$, {n_events} events)')
-        ax.spines[['top', 'right']].set_visible(False)
+        self._hide_spines(ax)
         ax.grid(axis='y', alpha=0.3)
         ax.set_axisbelow(True)
+
+    def _plot_best_model_counts(self, wins: dict, phases: str, n_events: int, path: Path) -> None:
+        '''
+        arg1 wins: {horizon: {model: events with the best R^2}}
+        arg2 phases: 'phases' or 'nophases'
+        arg3 n_events: number of events
+        arg4 path: output PNG
+        return: None; how many events each model predicted best (highest R^2), per horizon
+        source: none (utility)
+        '''
+        fig = Figure(figsize=(10, 5), dpi=100)
+        ax = fig.subplots()
+        times = list(wins)
+        models = list(wins[times[0]])
+        self._draw_win_bars(ax, wins, models)
+        ax.set_ylabel('events with the best $R^2$')
+        ax.set_title(f'{phases}: which model predicted each event best (highest $R^2$, {n_events} events)')
         ax.legend(frameon=False)
         fig.tight_layout()
         fig.savefig(path, dpi=150)
@@ -659,31 +612,45 @@ class PlotStuff:
     # ---------- per-event metric histograms ('events' bootstrap mode) ----------
 
     def _best_event_models(self, means: dict, metric: str) -> list[str]:
-        # Every model tied for the best mean on one metric (ties are shared wins). Posner can't win a lag.
+        '''
+        arg1 means: {model: mean of the metric on one event}
+        arg2 metric: metric
+        return: every model tied for the best mean (ties are shared wins); Posner cannot win a lag
+        source: none (utility)
+        '''
         rule = self.metric_best[metric]
         scored = {mt: v for mt, v in means.items()
-                  if np.isfinite(v) and not (rule == 'zero' and mt in self.lag_disqualified)}
+                  if np.isfinite(v) and not (rule == 'zero' and mt in self.LAG_DISQUALIFIED)}
         if not scored:
             return []
         score = {mt: {'min': v, 'max': -v, 'zero': abs(v)}[rule] for mt, v in scored.items()}
         top = min(score.values())
         return [mt for mt, sc in score.items() if np.isclose(sc, top)]
 
-    def _draw_event_histogram(self, ax, values: np.ndarray, mean: float, se: float, sb: float, best: bool) -> None:
-        # Same look as the per-dataset histograms: bars, mean, mean +/- SE (shaded), 95% percentile CI, info box.
+    def _draw_event_histogram(self, ax: matplotlib.axes.Axes, values: np.ndarray, mean: float, se: float, sb: float,
+                              best: bool) -> None:
+        '''
+        arg1 ax: axes
+        arg2 values: one value per dataset (and seed)
+        arg3 mean: bootstrap mean
+        arg4 se: bootstrap standard error
+        arg5 sb: bootstrap standard bias
+        arg6 best: green border on the info box
+        return: None; histogram, mean, mean ± SE (shaded), mean + SB, 95 % percentile interval, info box
+        source: Devore (2012), p. 252 (bootstrap standard error); percentile interval: UNVERIFIED —
+                Efron & Tibshirani (1993), An Introduction to the Bootstrap
+        '''
         bar_c, mean_c, se_c, sb_c, ci_c = self.palette[:5]
         if len(values) == 0:
             ax.text(0.5, 0.5, 'no data', ha='center', va='center', transform=ax.transAxes)
-            ax.set_xticks([]); ax.set_yticks([])
+            ax.set_xticks([])
+            ax.set_yticks([])
             return
         if np.unique(values).size <= 1:
-            ax.text(0.5, 0.5, f'all values = {values[0]:.3f}\n(n={len(values)})', ha='center', va='center',
-                    transform=ax.transAxes, fontsize=9, bbox=self._info_box(best))
-            ax.set_xticks([]); ax.set_yticks([])
+            self._draw_constant_panel(ax, f'all values = {values[0]:.3f}\n(n={len(values)})', best, fontsize=9)
             return
-
-        n_bins = max(4, len(np.histogram_bin_edges(values, bins='auto')) - 1)
-        ax.hist(values, bins=n_bins, color=bar_c, edgecolor='white')
+        ax.hist(values, bins=max(4, len(np.histogram_bin_edges(values, bins='auto')) - 1), color=bar_c,
+                edgecolor='white')
         ci_lo, ci_hi = np.percentile(values, [2.5, 97.5])
         top = ax.get_ylim()[1]
         if np.isfinite(se):
@@ -694,71 +661,96 @@ class PlotStuff:
             ax.vlines(mean + sb, 0, top, colors=sb_c, linewidth=1.5, label='mean + SB')
         ax.vlines([ci_lo, ci_hi], 0, top, colors=ci_c, linestyles=':', linewidth=2, label='95% CI (percentile)')
         ax.set_ylim(0, top)
-        text = (f"n = {len(values)}\nmean = {mean:.3f}\nSE = {se:.3f}\nSB = {sb:.3f}\n"
-                f"95% CI: ({ci_lo:.3f}, {ci_hi:.3f})")
-        ax.text(0.97, 0.95, text, fontsize=8, ha='right', va='top', transform=ax.transAxes, bbox=self._info_box(best))
+        ax.text(0.97, 0.95, f'n = {len(values)}\nmean = {mean:.3f}\nSE = {se:.3f}\nSB = {sb:.3f}\n'
+                f'95% CI: ({ci_lo:.3f}, {ci_hi:.3f})', fontsize=8, ha='right', va='top', transform=ax.transAxes,
+                bbox=self._info_box(best))
 
     def plot_event_metric_histograms(self, mean_estimate_data: tuple[pd.DataFrame]) -> None:
-        # Needs Analysis in 'events' bootstrap mode. One PNG per (phases, metric, event): rows = models,
-        # columns = t+6 / t+12, saved as metrics_analysis/hists/<phases>/<metric>/event_NN.png, plus a
-        # best_model_counts.png per metric folder. Values = mean_estimate_data (one row per dataset, seed and
-        # event); mean and SE come from the mean_bootstrap_estimates / bootstrap_standard_errors CSVs.
+        '''
+        arg1 mean_estimate_data: (baseline, champion) estimates, one row per dataset, seed and event
+        return: None; needs Analysis in 'events' bootstrap mode; one PNG per (phases, metric, event), rows = models,
+                columns = horizons, saved as metrics_analysis/hists/<phases>/<metric>/event_NN.png, plus a
+                best_model_counts.png per metric folder
+        source: none (utility)
+        '''
         a = self.analysis
-        metrics, times = a.desired_results_metrics, a.times
         values = pd.concat(mean_estimate_data, ignore_index=True)
-        means = pd.concat([self._load_summary(prefix, 'mean_bootstrap_estimates') for prefix in ('baseline', 'champion')])
-        ses = pd.concat([self._load_summary(prefix, 'bootstrap_standard_errors') for prefix in ('baseline', 'champion')])
-        sbs = pd.concat([self._load_summary(prefix, 'bootstrap_standard_bias') for prefix in ('baseline', 'champion')])
+        means = self._load_summaries('mean_bootstrap_estimates')
+        ses = self._load_summaries('bootstrap_standard_errors')
+        sbs = self._load_summaries('bootstrap_standard_bias')
         groups = {k: g for k, g in values.groupby(a.bootstrap_keys)}
-        models = [mt for mt in a.baseline_names + a.champion_names if mt in set(values['model_type'])]
+        models = self._models_present(set(values['model_type']))
         events = sorted(values['event'].unique(), key=lambda e: int(e[1:]))
-
         for p in a.phases:
-            for m in metrics:
-                out_dir = a.results_folder / a.hists_folder / self.phase_folders[p] / self.metric_folders[m]
+            for m in a.desired_results_metrics:
+                out_dir = a.results_folder / a.hists_folder / self.PHASE_FOLDERS[p] / self.metric_folders[m]
                 out_dir.mkdir(parents=True, exist_ok=True)
-                wins = {t: {mt: 0 for mt in models} for t in times}
+                wins = {t: {mt: 0 for mt in models} for t in a.times}
                 for e in events:
-                    best = {}
-                    for t in times:
-                        event_means = {mt: means.loc[(mt, p, t, e), m] for mt in models if (mt, p, t, e) in means.index}
-                        best[t] = self._best_event_models(event_means, m)
+                    best = {t: self._best_event_models({mt: means.loc[(mt, p, t, e), m] for mt in models
+                                                        if (mt, p, t, e) in means.index}, m) for t in a.times}
+                    for t in a.times:
                         for mt in best[t]:
-                            wins[t][mt] += 1          # ties: every tied model gets the win
-
+                            wins[t][mt] += 1
                     fig = Figure(figsize=(12, 2.8 * len(models)), dpi=100)
-                    axes = fig.subplots(len(models), len(times), squeeze=False)
+                    axes = fig.subplots(len(models), len(a.times), squeeze=False)
                     fig.suptitle(f'{self._event_title(e)}\n{p}: {m} per event')
                     for row, mt in enumerate(models):
-                        for col, t in enumerate(times):
+                        for col, t in enumerate(a.times):
                             ax = axes[row, col]
                             ax.set_title(f'{mt}, {t}', fontsize=10)
                             key = (mt, p, t, e)
                             v = groups[key][m].dropna().to_numpy() if key in groups else np.array([])
-                            mean = means.loc[key, m] if key in means.index else np.nan
-                            se = ses.loc[key, m] if key in ses.index else np.nan
-                            sb = sbs.loc[key, m] if key in sbs.index else np.nan
-                            self._draw_event_histogram(ax, v, mean, se, sb, best=mt in best[t])
-                    handles, labels = next((ax.get_legend_handles_labels() for ax in axes.flat
-                                            if ax.get_legend_handles_labels()[0]), ([], []))
-                    fig.legend(handles, labels, loc='upper right', ncol=3, fontsize=9)
+                            self._draw_event_histogram(ax, v, *(table.loc[key, m] if key in table.index else np.nan
+                                                                for table in (means, ses, sbs)),
+                                                       best=mt in best[t])
+                    fig.legend(*self._first_legend_entries(axes), loc='upper right', ncol=3, fontsize=9)
                     fig.tight_layout(rect=(0, 0, 1, 0.97))
                     fig.savefig(out_dir / f'event_{int(e[1:]):02d}.png', dpi=80)
-
                 self._plot_event_best_counts(wins, p, m, len(events), out_dir / 'best_model_counts.png')
 
+    def _plot_event_best_counts(self, wins: dict, phases: str, metric: str, n_events: int, path: Path) -> None:
+        '''
+        arg1 wins: {horizon: {model: events won}} for one metric
+        arg2 phases: 'phases' or 'nophases'
+        arg3 metric: metric
+        arg4 n_events: number of events
+        arg5 path: output PNG
+        return: None; events each model was best on, per horizon; Posner is left out of the lags
+        source: none (utility)
+        '''
+        rule = self.metric_best[metric]
+        times = list(wins)
+        models = [mt for mt in wins[times[0]] if not (rule == 'zero' and mt in self.LAG_DISQUALIFIED)]
+        fig = Figure(figsize=(10, 5), dpi=100)
+        ax = fig.subplots()
+        self._draw_win_bars(ax, wins, models)
+        rule_text = {'min': 'lowest', 'max': 'highest', 'zero': 'closest to 0'}[rule]
+        ax.set_title(f'{phases}: which model was best on each event, {metric} ({rule_text} mean, {n_events} events)')
+        ax.set_ylabel('events where the model was best')
+        ax.legend(frameon=False, loc='upper left')
+        if rule == 'zero':
+            ax.text(0.99, 0.98, self.LAG_NOTE, transform=ax.transAxes, ha='right', va='top', fontsize=8,
+                    bbox=self._info_box(False))
+        ax.text(0.0, -0.12, 'ties count as a win for every tied model', transform=ax.transAxes,
+                fontsize=8, color='0.4', va='top')
+        fig.tight_layout()
+        fig.savefig(path, dpi=120)
+
     def plot_train_time(self, train_times: pd.DataFrame) -> None:
-        # One PNG per phases: rows = models, columns = t+6 / t+12, saved as metrics_analysis/hists/<phases>/training_time.png.
-        # Values = one train time per dataset (seeds averaged, like the per-dataset histograms); the info box has
-        # mean, SE (1/(B-1)), SB (1/B) and the 95% percentile CI. Green box = fastest model in that column.
+        '''
+        arg1 train_times: metrics_analysis/csv/train_time.csv
+        return: None; one PNG per phases, rows = models, columns = horizons, one train time per dataset (seeds
+                averaged), saved as metrics_analysis/hists/<phases>/training_time.png (green = fastest model)
+        source: Devore (2012), p. 252 (bootstrap standard error)
+        '''
         a = self.analysis
         per_dataset = (train_times.groupby(['model_type', 'phases', 't', 'dataset'])['Train Time'].mean()
                        .reset_index())
-        models = [mt for mt in a.baseline_names + a.champion_names if mt in set(per_dataset['model_type'])]
+        models = self._models_present(set(per_dataset['model_type']))
         groups = {k: g['Train Time'].dropna().to_numpy() for k, g in per_dataset.groupby(['model_type', 'phases', 't'])}
-
         for p in a.phases:
-            out_dir = a.results_folder / a.hists_folder / self.phase_folders[p]
+            out_dir = a.results_folder / a.hists_folder / self.PHASE_FOLDERS[p]
             out_dir.mkdir(parents=True, exist_ok=True)
             fig = Figure(figsize=(12, 2.8 * len(models)), dpi=100)
             axes = fig.subplots(len(models), len(a.times), squeeze=False)
@@ -771,223 +763,80 @@ class PlotStuff:
                     v = groups.get((mt, p, t), np.array([]))
                     ax.set_title(f'{mt}, {t}', fontsize=10)
                     if len(v):
-                        diffs = v - v.mean()
-                        se = np.sqrt((diffs ** 2).sum() / (len(v) - 1)) if len(v) > 1 else np.nan   # get_standard_error
-                        sb = np.sqrt((diffs ** 2).sum() / len(v))                                   # get_standard_bias
-                        self._draw_event_histogram(ax, v, v.mean(), se, sb, best=mt == fastest)
+                        self._draw_event_histogram(ax, v, v.mean(), *self._standard_error_and_bias(v),
+                                                   best=mt == fastest)
                     else:
                         self._draw_event_histogram(ax, v, np.nan, np.nan, np.nan, best=False)
                     ax.set_xlabel('seconds', fontsize=8)
-            handles, labels = next((ax.get_legend_handles_labels() for ax in axes.flat
-                                    if ax.get_legend_handles_labels()[0]), ([], []))
-            fig.legend(handles, labels, loc='upper right', ncol=4, fontsize=9)
+            fig.legend(*self._first_legend_entries(axes), loc='upper right', ncol=4, fontsize=9)
             fig.tight_layout(rect=(0, 0, 1, 0.97))
             fig.savefig(out_dir / 'training_time.png', dpi=120)
-
-    def _plot_event_best_counts(self, wins: dict, phases: str, metric: str, n_events: int, path) -> None:
-        # Bars = events each model was best on for one metric, t+6 vs t+12. Posner is left out of the lags.
-        times = list(wins)
-        rule = self.metric_best[metric]
-        models = [mt for mt in wins[times[0]] if not (rule == 'zero' and mt in self.lag_disqualified)]
-        colors = {times[0]: self.palette[0], times[-1]: self.palette[5]}
-        width = 0.8 / len(times)
-
-        fig = Figure(figsize=(10, 5), dpi=100)
-        ax = fig.subplots()
-        x = np.arange(len(models))
-        for i, t in enumerate(times):
-            counts = [wins[t][mt] for mt in models]
-            bars = ax.bar(x + (i - (len(times) - 1) / 2) * width, counts, width * 0.95, color=colors[t], label=t)
-            ax.bar_label(bars, labels=[str(c) if c else '' for c in counts], padding=2, fontsize=9)
-        rule_text = {'min': 'lowest', 'max': 'highest', 'zero': 'closest to 0'}[rule]
-        ax.set_title(f'{phases}: which model was best on each event, {metric} ({rule_text} mean, {n_events} events)')
-        ax.set_xticks(x, models)
-        ax.set_ylabel('events where the model was best')
-        ax.spines[['top', 'right']].set_visible(False)
-        ax.grid(axis='y', alpha=0.3)
-        ax.set_axisbelow(True)
-        ax.legend(frameon=False, loc='upper left')
-        if rule == 'zero':
-            ax.text(0.99, 0.98, self.lag_note, transform=ax.transAxes, ha='right', va='top', fontsize=8,
-                    bbox=self._info_box(False))
-        ax.text(0.0, -0.12, 'ties count as a win for every tied model', transform=ax.transAxes,
-                fontsize=8, color='0.4', va='top')
-        fig.tight_layout()
-        fig.savefig(path, dpi=120)
-
-    def plot_hypothesis_grid(self, test_table: pd.DataFrame, test_folder: str, title_test: str,
-                             hypothesis_lines: list[str], reject_label: str) -> None:
-        # One PNG per champion: a reject / don't-reject grid against each baseline, for one hypothesis test table
-        # (Analysis.perform_welch_test or perform_levene_test). Rows = metrics, columns = t+6 / t+12 x phases /
-        # no phases, each cell shows the one-sided p-value. Green = reject H0 (reject_label), red = don't reject,
-        # grey = not enough data. Saved as results/metrics_analysis/hypothesis_grids/<test_folder>/<champion>.png
-        from matplotlib.patches import Rectangle, FancyBboxPatch
-        analysis = self.analysis
-        state_colours = {'reject': '#0ca30c', 'keep': '#d03b3b', 'na': '#e1e0d9'}
-        state_words = {'reject': 'Reject', 'keep': "Don't reject", 'na': 'n/a'}
-        metrics = [metric for metric in analysis.results_metrics if metric in set(test_table['metric'])]
-        columns = [(horizon, phases) for horizon in analysis.times for phases in analysis.phases]
-        column_labels = [f"{horizon}\n{'phases' if phases == 'phases' else 'no phases'}" for horizon, phases in columns]
-        baseline_names = [name for name in analysis.baseline_names if name in set(test_table['baseline'])]
-        p_values = test_table.set_index(['model_type', 'baseline', 'metric', 't', 'phases'])['p_value']
-        significance_level = analysis.significance_level
-
-        output_folder = analysis.results_folder / 'metrics_analysis' / 'hypothesis_grids' / test_folder
-        output_folder.mkdir(parents=True, exist_ok=True)
-        for champion_name in [name for name in analysis.champion_names if name in set(test_table['model_type'])]:
-            figure = Figure(figsize=(12, 3.0 * len(baseline_names) + 1.0), dpi=100)
-            figure.suptitle(f'{champion_name} vs baselines: {title_test}, alpha = {significance_level}', fontsize=13)
-            layout = figure.add_gridspec(len(baseline_names), 2, width_ratios=[1, 2.4], wspace=0.25, hspace=0.45)
-
-            # Left: the hypotheses and the colour legend
-            hypothesis_panel = figure.add_subplot(layout[:, 0])
-            hypothesis_panel.axis('off')
-            hypothesis_panel.text(0.02, 0.5, '\n'.join(hypothesis_lines), va='center', ha='left', fontsize=9,
-                                  family='monospace', bbox=dict(boxstyle='round,pad=0.8', fc='#f7f7f5', ec='#c3c2b7'))
-            legend_patches = [Rectangle((0, 0), 1, 1, fc=state_colours[state]) for state in ('reject', 'keep', 'na')]
-            hypothesis_panel.legend(legend_patches, [f'Reject H0 ({reject_label})', "Don't reject H0", 'Not enough data'],
-                                    loc='lower left', fontsize=9, frameon=False)
-
-            # Right: one grid per baseline
-            for baseline_index, baseline_name in enumerate(baseline_names):
-                grid_axes = figure.add_subplot(layout[baseline_index, 1])
-                grid_axes.set_title(f'vs {baseline_name}', fontsize=11)
-                for row_index, metric in enumerate(metrics):
-                    for column_index, (horizon, phases) in enumerate(columns):
-                        p_value = p_values.get((champion_name, baseline_name, metric, horizon, phases), np.nan)
-                        state = 'na' if pd.isna(p_value) else 'reject' if p_value < significance_level else 'keep'
-                        grid_axes.add_patch(FancyBboxPatch((column_index + 0.04, row_index + 0.06), 0.92, 0.88,
-                                                           boxstyle='round,pad=0,rounding_size=0.06',
-                                                           fc=state_colours[state], ec='none'))
-                        cell_text = state_words[state] if state == 'na' else f'{state_words[state]}\np = {p_value:.3g}'
-                        grid_axes.text(column_index + 0.5, row_index + 0.5, cell_text, ha='center', va='center',
-                                       fontsize=8, color='#0b0b0b' if state == 'na' else 'white')
-                grid_axes.set_xlim(0, len(columns))
-                grid_axes.set_ylim(len(metrics), 0)
-                grid_axes.set_xticks(np.arange(len(columns)) + 0.5, column_labels, fontsize=9)
-                grid_axes.set_yticks(np.arange(len(metrics)) + 0.5, metrics, fontsize=9)
-                grid_axes.xaxis.tick_top()
-                grid_axes.tick_params(length=0)
-                for spine in grid_axes.spines.values():
-                    spine.set_visible(False)
-
-            figure.savefig(output_folder / f'{champion_name}.png', dpi=120, bbox_inches='tight')
-
-    def plot_welch_grids(self, welch_test: pd.DataFrame) -> None:
-        # Is the champion's mean better? -> results/metrics_analysis/hypothesis_grids/welch/<champion>.png
-        alternative_by_metric = welch_test.drop_duplicates('metric').set_index('metric')['h_a']
-        metrics = [metric for metric in self.analysis.results_metrics if metric in alternative_by_metric.index]
-        metric_width = max(len(metric) for metric in metrics)
-        shorten = lambda hypothesis: hypothesis.replace('champion', 'c').replace('baseline', 'b')
-        hypothesis_lines = ['H0: champion no better', 'HA: (reject => champion better)', '']
-        hypothesis_lines += [f'{metric:<{metric_width}}  {shorten(alternative_by_metric[metric])}' for metric in metrics]
-        hypothesis_lines += ['', 'c = champion, b = baseline', 'lags: distance from 0', 'p = one-sided p-value']
-        self.plot_hypothesis_grid(welch_test, 'welch', 'one-sided Welch t-test on the per-dataset means',
-                                  hypothesis_lines, 'champion better')
-
-    def plot_levene_grids(self, levene_test: pd.DataFrame) -> None:
-        # Is the champion's spread smaller? -> results/metrics_analysis/hypothesis_grids/levene/<champion>.png
-        hypothesis_lines = ['H0: var(c) >= var(b)', 'HA: var(c) <  var(b)', '(reject => champion has',
-                            ' a smaller spread)', '',
-                            'every metric, raw values', '(lags not converted to |lag|)', '',
-                            'c = champion, b = baseline', 'p = one-sided p-value']
-        self.plot_hypothesis_grid(levene_test, 'levene', "one-sided Levene's test (median centre) on the per-dataset values",
-                                  hypothesis_lines, 'smaller spread')
 
     # ---------- data overview: the input series and the bootstrap datasets -> photos/ ----------
 
     def _flux_channels(self) -> dict:
-        # column -> (label, colour), the same in every overview plot
-        return {'electron':      ('Electron (low energy)',  self.palette[1]),
+        '''
+        return: column -> (label, colour), the same in every event plot
+        source: none (utility)
+        '''
+        return {'electron': ('Electron (low energy)', self.palette[1]),
                 'electron_high': ('Electron (high energy)', self.palette[3]),
-                'proton':        ('Proton',                 self.palette[7])}
+                'proton': ('Proton', self.palette[7])}
 
-    def _event_rows(self, data_folder: str) -> list[tuple[int, int]]:
-        # Row span of each event in data_0: 36 steps (3 h) before onset to the event end, as the bootstrap keeps them
-        with open(f'{data_folder}/event_indices.txt') as f:
-            return [(max(int(line.split()[0]) - 36, 0), int(line.split()[3])) for line in f if line.strip()]
+    @staticmethod
+    def _event_rows(data_folder: str) -> list[tuple[int, int]]:
+        '''
+        arg1 data_folder: folder with event_indices.txt
+        return: (first row, last row) of each event in data_0: 36 steps (3 h) before onset to the event end,
+                as the bootstrap keeps them
+        source: none (utility)
+        '''
+        e = np.loadtxt(f'{data_folder}/event_indices.txt', dtype=int, ndmin=2)
+        return list(zip(np.maximum(e[:, 0] - 36, 0).tolist(), e[:, 3].tolist()))
 
-    def _flux_limits(self, df: pd.DataFrame) -> dict:
-        # Fixed y-range per channel (from data_0), so the original and every bootstrap share the same scale
-        limits = {}
-        for col in self._flux_channels():
-            low, high = df[col].min(), df[col].max()
-            pad = 0.04 * (high - low)
-            limits[col] = (low - pad, high + pad)
-        return limits
-
-    def _draw_flux_panels(self, fig, x, df: pd.DataFrame, spans: list, title: str, xlabel: str,
-                          limits: dict) -> None:
-        # One panel per channel (shared x), events shaded, ln(10) = 10 pfu threshold on the proton panel
-        channels = self._flux_channels()
-        axes = fig.subplots(len(channels), 1, sharex=True)
-        fig.suptitle(title, fontsize=13)
-        for ax, (col, (label, colour)) in zip(axes, channels.items()):
-            for start, end in spans:
-                ax.axvspan(start, end, color=self.sep_c, alpha=0.45, lw=0)
-            ax.plot(x, df[col].to_numpy(), color=colour, lw=0.4, rasterized=True)
-            ax.set_ylim(*limits[col])
-            ax.set_ylabel(f'{label}\nln(flux)', fontsize=9)
-            ax.grid(axis='y', color='#e1e0d9', lw=0.5)
-            for side in ('top', 'right'):
-                ax.spines[side].set_visible(False)
-        axes[-1].axhline(np.log(10), color='#0b0b0b', ls='--', lw=0.8, label='ln(10) = 10 pfu')
-        handles = [Line2D([], [], color=self.sep_c, alpha=0.45, lw=8, label='SEP events'),
-                   Line2D([], [], color='#0b0b0b', ls='--', lw=0.8, label='ln(10) = 10 pfu')]
-        axes[0].legend(handles=handles, loc='upper right', fontsize=8, frameon=False)
-        axes[-1].set_xlabel(xlabel)
-        fig.tight_layout()
-
-    def plot_flux_series(self, data_folder: str = 'data', out_dir: str = 'photos') -> None:
-        # The whole original series (data_0): electron low, electron high and proton, events shaded.
-        # Saved as photos/flux_series.png
-        df = pd.read_csv(f'{data_folder}/data_0.csv', usecols=['time', 'electron', 'electron_high', 'proton'])
-        time = pd.to_datetime(df['time'])
-        spans = [(time.iloc[s], time.iloc[min(e, len(df) - 1)]) for s, e in self._event_rows(data_folder)]
-        limits = self._flux_limits(df)
-        # Missing data: start a new line segment after any gap over 1 h instead of drawing straight across it
-        gap = time.diff() > pd.Timedelta(hours=1)
-        df = df.mask(gap, np.nan)
-        fig = Figure(figsize=(16, 8))
-        self._draw_flux_panels(fig, time, df, spans, f'Particle flux, {time.iloc[0]:%Y} to {time.iloc[-1]:%Y} '
-                               f'({len(spans)} SEP events shaded)', 'Date', limits)
-        Path(out_dir).mkdir(parents=True, exist_ok=True)
-        fig.savefig(Path(out_dir) / 'flux_series.png', dpi=150)
+    def _annotate_event_times(self, ax: matplotlib.axes.Axes, time: pd.Series,
+                              marks: tuple[tuple[pd.Timestamp, str], ...]) -> None:
+        '''
+        arg1 ax: axes
+        arg2 time: timestamps of the plotted window
+        arg3 marks: (time, name) of onset, threshold and peak
+        return: None; dotted line per mark with its time, labels staggered (onset and threshold are often close)
+                and right-aligned in the last quarter so they stay inside; 30 % headroom keeps them off the data
+        source: none (utility)
+        '''
+        y_low, y_high = ax.get_ylim()
+        ax.set_ylim(y_low, y_high + 0.3 * (y_high - y_low))
+        span = (time.iloc[-1] - time.iloc[0]).total_seconds()
+        for k, (t, name) in enumerate(marks):
+            ax.axvline(t, color='#898781', lw=0.8, ls=':')
+            right = (t - time.iloc[0]).total_seconds() > 0.75 * span
+            ax.annotate(f'{name} {t:%Y-%m-%d %H:%M}', (t, 1), xycoords=('data', 'axes fraction'),
+                        xytext=(-3 if right else 3, -12 - 13 * k), textcoords='offset points',
+                        ha='right' if right else 'left', fontsize=9, color='#5f5e5a',
+                        bbox=dict(boxstyle='square,pad=0.15', fc='white', ec='none', alpha=0.85))
 
     def plot_events(self, data_folder: str = 'data', out_dir: str = 'photos') -> None:
-        # Every SEP event in its own PNG: 3 h before onset to the event end, the three channels, and the
-        # onset / threshold / peak times marked and labelled. Saved as photos/events/event_e<NN>.png
-        import matplotlib.dates as mdates
+        '''
+        arg1 data_folder: folder of data_0.csv and the event files
+        arg2 out_dir: output folder
+        return: None; every SEP event in its own PNG (3 h before onset to the event end, three channels, onset /
+                threshold / peak marked), saved as <out_dir>/events/event_e<NN>.png
+        source: none (utility)
+        '''
         df = pd.read_csv(f'{data_folder}/data_0.csv', usecols=['time', 'electron', 'electron_high', 'proton'])
         timestamps = read_event_timestamps(f'{data_folder}/event_timestamps.txt')
         events_dir = Path(out_dir) / 'events'
         events_dir.mkdir(parents=True, exist_ok=True)
-
         for n, (start, end) in enumerate(self._event_rows(data_folder)):
             window = df.iloc[start:end + 1]
             time = pd.to_datetime(window['time'])
             onset, threshold, peak, event_end = (pd.to_datetime(t) for t in timestamps[n])
-
             fig = Figure(figsize=(12, 5.5))
             ax = fig.subplots()
             for col, (label, colour) in self._flux_channels().items():
                 ax.plot(time, window[col], color=colour, lw=2, label=label)
             ax.axhline(np.log(10), color='#0b0b0b', ls='--', lw=0.8, label='ln(10) = 10 pfu')
-
-            # Marker lines, labelled with their time; staggered because onset and threshold are often close,
-            # and right-aligned near the right edge so the label stays inside the plot.
-            # Headroom above the data keeps the labels off the lines.
-            y_low, y_high = ax.get_ylim()
-            ax.set_ylim(y_low, y_high + 0.3 * (y_high - y_low))
-            span = (time.iloc[-1] - time.iloc[0]).total_seconds()
-            for k, (t, name) in enumerate(((onset, 'onset'), (threshold, 'threshold'), (peak, 'peak'))):
-                ax.axvline(t, color='#898781', lw=0.8, ls=':')
-                right = (t - time.iloc[0]).total_seconds() > 0.75 * span
-                ax.annotate(f'{name} {t:%Y-%m-%d %H:%M}', (t, 1), xycoords=('data', 'axes fraction'),
-                            xytext=(-3 if right else 3, -12 - 13 * k), textcoords='offset points',
-                            ha='right' if right else 'left', fontsize=9, color='#5f5e5a',
-                            bbox=dict(boxstyle='square,pad=0.15', fc='white', ec='none', alpha=0.85))
-
+            self._annotate_event_times(ax, time, ((onset, 'onset'), (threshold, 'threshold'), (peak, 'peak')))
             ax.set_title(f'Event e{n + 1}: onset {onset:%Y-%m-%d %H:%M}, end {event_end:%Y-%m-%d %H:%M} UTC',
                          fontsize=12)
             ax.set_ylabel('ln(flux)')
@@ -995,105 +844,258 @@ class PlotStuff:
             locator = mdates.AutoDateLocator()
             ax.xaxis.set_major_locator(locator)
             ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
-            ax.grid(axis='y', color='#e1e0d9', lw=0.5)
-            for side in ('top', 'right'):
-                ax.spines[side].set_visible(False)
+            ax.grid(axis='y', color=self.GRID_C, lw=0.5)
+            self._hide_spines(ax)
             ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.14), ncol=4, fontsize=9, frameon=False)
             fig.tight_layout()
             fig.savefig(events_dir / f'event_e{n + 1:02d}.png', dpi=150)
 
+    def collapsed_time_axis(self, time: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+        '''
+        arg1 time: timestamp of every row
+        return: (x in days with every gap longer than FLUX_MIN_GAP shrunk to FLUX_SHOWN_GAP,
+                 positions of the rows that start right after such a gap)
+        source: none (utility)
+        '''
+        step = time.diff().fillna(pd.Timedelta(0))
+        is_gap = step > self.FLUX_MIN_GAP
+        removed = (step - self.FLUX_SHOWN_GAP).where(is_gap, pd.Timedelta(0)).cumsum()
+        x = ((time - time.iloc[0] - removed).dt.total_seconds() / 86400).to_numpy()
+        return x, np.flatnonzero(is_gap.to_numpy())
+
+    @staticmethod
+    def split_at_gaps(values: np.ndarray, breaks: np.ndarray) -> np.ndarray:
+        '''
+        arg1 values: one value per row
+        arg2 breaks: positions of the rows that start right after a gap
+        return: values with a NaN inserted before every break, so no line is drawn across a gap
+        source: none (utility)
+        '''
+        return np.insert(np.asarray(values, dtype=float), breaks, np.nan)
+
+    def set_year_ticks(self, ax: matplotlib.axes.Axes, time: pd.Series, x: np.ndarray) -> None:
+        '''
+        arg1 ax: the axes
+        arg2 time: timestamp of every row
+        arg3 x: the collapsed time axis of every row
+        return: None; one tick per 1 January, placed on the collapsed axis
+        source: none (utility)
+        '''
+        years = pd.date_range(f'{time.dt.year.min() + 1}-01-01', time.max(), freq='YS')
+        ax.set_xticks(self.dates_on_axis(years, time, x), [str(y.year) for y in years])
+
+    @staticmethod
+    def dates_on_axis(dates: pd.DatetimeIndex, time: pd.Series, x: np.ndarray) -> np.ndarray:
+        '''
+        arg1 dates: dates to place
+        arg2 time: timestamp of every row
+        arg3 x: the collapsed time axis of every row
+        return: the x position of each date, interpolated between rows in the series' own time unit
+        source: none (utility)
+        '''
+        unit = time.dt.unit
+        return np.interp(dates.as_unit(unit).asi8, time.astype(f'datetime64[{unit}]').astype('int64').to_numpy(), x)
+
+    @staticmethod
+    def event_row_mask(n_rows: int, spans: list[tuple[int, int]]) -> np.ndarray:
+        '''
+        arg1 n_rows: number of rows in the series
+        arg2 spans: (first row, last row) of every event
+        return: True for every row inside an event
+        source: none (utility)
+        '''
+        starts, ends = np.array(spans, dtype=int).reshape(-1, 2).T
+        steps = np.zeros(n_rows + 1, dtype=int)
+        np.add.at(steps, np.clip(starts, 0, n_rows), 1)
+        np.add.at(steps, np.clip(ends + 1, 0, n_rows), -1)
+        return np.cumsum(steps[:-1]) > 0
+
+    def mark_timeline_events(self, ax: matplotlib.axes.Axes, time: pd.Series, x: np.ndarray) -> None:
+        '''
+        arg1 ax: the axes
+        arg2 time: timestamp of every row
+        arg3 x: the collapsed time axis of every row
+        return: None; a labelled dashed vertical line at each TIMELINE_MARKERS date inside the plotted period:
+                (date, label side 'left' or 'right', colour, opacity, line height as a fraction of the axes);
+                the label sits just below the top of its line
+        source: solar cycle: NOAA SWPC observed-solar-cycle-indices.json, smoothed_ssn: Cycle 23 minimum 11.2 (1996-08),
+                maximum 180.3 (2001-11), https://services.swpc.noaa.gov/json/solar-cycle/observed-solar-cycle-indices.json;
+                EPHIN failure mode 1996-10-31: UNVERIFIED — date given by the author, check the SOHO/EPHIN instrument documentation
+        '''
+        for name, (when, side, colour, alpha, height) in self.TIMELINE_MARKERS.items():
+            if time.iloc[0] <= when <= time.iloc[-1]:
+                position = self.dates_on_axis(pd.DatetimeIndex([when]), time, x)[0]
+                ax.axvline(position, ymax=height, color=colour, alpha=alpha, lw=0.8, ls=(0, (4, 2)), zorder=4)
+                ax.text(position, height - 0.02, f'{name} ' if side == 'left' else f' {name}',
+                        transform=ax.get_xaxis_transform(), ha='right' if side == 'left' else 'left', va='top',
+                        fontsize=7, color=colour, alpha=max(alpha, 0.8))
+
+    def draw_flux_overview(self, ax: matplotlib.axes.Axes, time: pd.Series, df: pd.DataFrame,
+                           events: np.ndarray, mark_cycles: bool = False) -> None:
+        '''
+        arg1 ax: the axes
+        arg2 time: timestamp of every row
+        arg3 df: the electron, electron_high and proton columns (ln flux)
+        arg4 events: True for every row inside an SEP event
+        arg5 mark_cycles: draw the solar-cycle start lines (only meaningful on real calendar dates)
+        return: None; protons solid, both electron channels faded, SEP events shaded, 10 pfu line, long gaps collapsed
+        source: none (utility)
+        '''
+        x, breaks = self.collapsed_time_axis(time)
+        ax.fill_between(x, 0, 1, where=events, transform=ax.get_xaxis_transform(), color=self.sep_c, alpha=0.45,
+                        lw=0, label='SEP events', zorder=0)
+        series = [('electron', 'Electrons', self.palette[1], self.FLUX_ELECTRON_ALPHA, 0.4),
+                  ('electron_high', 'High-energy electrons', self.palette[3], self.FLUX_ELECTRON_ALPHA, 0.4),
+                  ('proton', 'Protons', self.palette[0], 1.0, 0.5)]
+        for column, label, colour, alpha, width in series:
+            ax.plot(self.split_at_gaps(x, breaks), self.split_at_gaps(df[column].to_numpy(), breaks), color=colour,
+                    alpha=alpha, lw=width, label=label, rasterized=True)
+        ax.axhline(np.log(10), color=self.palette[5], lw=0.8, ls=(0, (5, 2)), label='10 pfu', zorder=3)
+        self.set_year_ticks(ax, time, x)
+        if mark_cycles:
+            self.mark_timeline_events(ax, time, x)
+        ax.set_xlim(x[0], x[-1])
+        ax.set_ylabel('ln flux  [1/(cm² s sr)]')
+        self._hide_spines(ax)
+        legend = ax.legend(loc='lower right', bbox_to_anchor=(1, 1.0), ncol=5, borderaxespad=0.2)
+        for line in legend.get_lines():
+            line.set_alpha(min(1.0, 3 * (line.get_alpha() or 1.0)))
+            line.set_linewidth(1.5)
+
+    def save_flux_overview(self, time: pd.Series, df: pd.DataFrame, events: np.ndarray, path: Path,
+                           xlabel: str | None = None, mark_cycles: bool = False) -> None:
+        '''
+        arg1 time: timestamp of every row
+        arg2 df: the electron, electron_high and proton columns (ln flux)
+        arg3 events: True for every row inside an SEP event
+        arg4 path: output path without suffix; written as .png (300 dpi)
+        arg5 xlabel: x-axis label, or None for none
+        arg6 mark_cycles: draw the solar-cycle start lines
+        return: None
+        source: none (utility)
+        '''
+        with matplotlib.rc_context(self.AGU_RC):
+            fig = Figure(figsize=(self.AGU_TWO_COL, 60 * self.MM))
+            ax = fig.subplots()
+            self.draw_flux_overview(ax, time, df, events, mark_cycles)
+            if xlabel:
+                ax.set_xlabel(xlabel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(path.with_suffix('.png'), dpi=300)
+
+    def plot_flux_series(self, data_folder: str = 'data', out_dir: str = 'photos') -> None:
+        '''
+        arg1 data_folder: folder of the data_<k>.csv files
+        arg2 out_dir: output folder
+        return: None; the original series (data_0) as <out_dir>/flux_series.png
+        source: none (utility)
+        '''
+        df = pd.read_csv(f'{data_folder}/data_0.csv', usecols=['time', 'electron', 'electron_high', 'proton'])
+        events = self.event_row_mask(len(df), self._event_rows(data_folder))
+        self.save_flux_overview(pd.to_datetime(df['time']), df, events, Path(out_dir) / 'flux_series',
+                                mark_cycles=True)
+
     def plot_bootstrap_series(self, data_folder: str = 'data', out_dir: str = 'photos',
                               bootstraps: tuple[int, ...] | None = None) -> None:
-        # Bootstrapped series, same layout and y-scale as flux_series.png. The bootstrap shuffles ~7 h background
-        # blocks and whole events, so its own timestamps are out of order. Row i is plotted at
-        # data_0's start date + 5 min x i instead: a continuous calendar in the order the models see the rows.
-        # (data_0's own dates have missing-data gaps; the bootstrap has none, so it isn't put on those.)
-        # Shading shows where each event landed. bootstraps=None plots every data_<k>.csv (k >= 1).
-        # Saved as photos/bootstraps/bootstrap_<k>.png
-        original_df = pd.read_csv(f'{data_folder}/data_0.csv', usecols=['time', 'electron', 'electron_high', 'proton'])
-        original = original_df['time']
-        limits = self._flux_limits(original_df)
-        dates = pd.Series(pd.to_datetime(original.iloc[0]) + pd.Timedelta(minutes=5) * np.arange(len(original)))
-        event_times = set()
-        for s, e in self._event_rows(data_folder):
-            event_times.update(original.iloc[s:e])
-
+        '''
+        arg1 data_folder: folder of the data_<k>.csv files
+        arg2 out_dir: output folder
+        arg3 bootstraps: which data_<k>.csv to plot (k >= 1); None = all of them
+        return: None; each as <out_dir>/bootstraps/bootstrap_<k>.png. The bootstrap shuffles background
+                blocks and whole events, so its own timestamps are out of order: row i is drawn at data_0's start
+                + 5 min x i, the order the models see the rows
+        source: none (utility)
+        '''
+        original_times = pd.read_csv(f'{data_folder}/data_0.csv', usecols=['time'])['time']
+        event_times = original_times[self.event_row_mask(len(original_times), self._event_rows(data_folder))]
+        start = pd.to_datetime(original_times.iloc[0])
         if bootstraps is None:
             bootstraps = sorted(int(f.stem.split('_')[1]) for f in Path(data_folder).glob('data_*.csv')
                                 if f.stem.split('_')[1] != '0')
-        boot_dir = Path(out_dir) / 'bootstraps'
-        boot_dir.mkdir(parents=True, exist_ok=True)
         for k in bootstraps:
             df = pd.read_csv(f'{data_folder}/data_{k}.csv', usecols=['time', 'electron', 'electron_high', 'proton'])
-            spans = self._bootstrap_spans(df, event_times, dates)
-            fig = Figure(figsize=(16, 8))
-            self._draw_flux_panels(fig, dates, df, spans, f'Bootstrap dataset data_{k}: block-shuffled background '
-                                   f'and events (events shaded)', 'Date (data_0 start + 5 min per row)', limits)
-            fig.savefig(boot_dir / f'bootstrap_{k}.png', dpi=150)
-
-    @staticmethod
-    def _bootstrap_spans(df: pd.DataFrame, event_times: set, dates: pd.Series) -> list:
-        # (start, end) dates of each run of rows in a bootstrap dataset that came from an event
-        in_event = df['time'].isin(event_times).to_numpy().astype(np.int8)
-        edges = np.flatnonzero(np.diff(np.concatenate([[0], in_event, [0]])))
-        return [(dates.iloc[a], dates.iloc[min(b, len(df) - 1)]) for a, b in zip(edges[::2], edges[1::2])]
+            rows = pd.Series(start + pd.Timedelta(minutes=5) * np.arange(len(df)))
+            self.save_flux_overview(rows, df, df['time'].isin(event_times).to_numpy(),
+                                    Path(out_dir) / 'bootstraps' / f'bootstrap_{k}',
+                                    xlabel='Date (data_0 start + 5 min per row)')
 
     # ---------- MAE / MSE comparison: box plots of the per-dataset values, bars of the bootstrap means ----------
 
-    def _error_metric_axes_grid(self, figure, title: str):
-        # Rows = MAE, MSE; columns = t+6, t+12 (the two error metrics, lower is better)
+    def _error_metric_axes_grid(self, figure: Figure, title: str) -> tuple[list[str], np.ndarray]:
+        '''
+        arg1 figure: figure
+        arg2 title: figure title
+        return: (['MAE', 'MSE'], axes grid with rows = those metrics, columns = horizons)
+        source: none (utility)
+        '''
         error_metrics = ['MAE', 'MSE']
         axes_grid = figure.subplots(len(error_metrics), len(self.analysis.times), squeeze=False)
         figure.suptitle(title, fontsize=13)
         return error_metrics, axes_grid
 
-    def _model_order_and_colours(self, model_names_present: set) -> tuple[list[str], list[str]]:
-        # Baselines first, then champions; baselines grey, champions blue (one colour per group, not per model)
-        analysis = self.analysis
-        ordered_models = [name for name in analysis.baseline_names + analysis.champion_names if name in model_names_present]
-        group_colours = [self.baseline_c if name in analysis.baseline_names else self.champion_c for name in ordered_models]
-        return ordered_models, group_colours
+    def _group_colours(self, models: list[str]) -> list[str]:
+        '''
+        arg1 models: model names in plot order
+        return: one colour per model: baselines orange, champions blue
+        source: none (utility)
+        '''
+        return [self.baseline_c if name in self.analysis.baseline_names else self.champion_c for name in models]
 
-    def _style_error_axes(self, axes, ordered_models: list[str], metric: str, horizon: str) -> None:
+    def _style_error_axes(self, axes: matplotlib.axes.Axes, ordered_models: list[str], metric: str,
+                          horizon: str) -> None:
+        '''
+        arg1 axes: axes
+        arg2 ordered_models: x tick labels
+        arg3 metric: 'MAE' or 'MSE'
+        arg4 horizon: horizon
+        return: None; title, rotated model ticks, unit label, light y grid
+        source: none (utility)
+        '''
         axes.set_title(f'{metric}, {horizon}', fontsize=11)
         axes.set_xticks(np.arange(len(ordered_models)), ordered_models, rotation=35, ha='right', fontsize=9)
-        unit = 'ln flux squared' if metric == 'MSE' else 'ln flux'
-        axes.set_ylabel(f'{metric} ({unit})', fontsize=9)
-        axes.grid(axis='y', color='#e1e0d9', lw=0.5)
+        axes.set_ylabel(f"{metric} ({'ln flux squared' if metric == 'MSE' else 'ln flux'})", fontsize=9)
+        axes.grid(axis='y', color=self.GRID_C, lw=0.5)
         axes.set_axisbelow(True)
-        for side in ('top', 'right'):
-            axes.spines[side].set_visible(False)
+        self._hide_spines(axes)
 
-    def _error_group_legend(self, figure) -> None:
-        group_patches = [Line2D([], [], color=self.baseline_c, lw=8, label='Baselines'),
-                         Line2D([], [], color=self.champion_c, lw=8, label='Champions')]
-        figure.legend(handles=group_patches, loc='upper right', ncol=2, fontsize=9, frameon=False)
+    def _error_group_legend(self, figure: Figure) -> None:
+        '''
+        arg1 figure: figure
+        return: None; baselines / champions colour legend at the top right
+        source: none (utility)
+        '''
+        figure.legend(handles=[Line2D([], [], color=self.baseline_c, lw=8, label='Baselines'),
+                               Line2D([], [], color=self.champion_c, lw=8, label='Champions')],
+                      loc='upper right', ncol=2, fontsize=9, frameon=False)
 
     def plot_mae_mse(self, mean_estimates: tuple[pd.DataFrame], bootstrap_means: tuple[pd.DataFrame],
                      bootstrap_std_errors: tuple[pd.DataFrame]) -> None:
-        # Two PNGs per phases, in results/metrics_analysis/hists/<phases>/:
-        #   mae_mse_boxplot.png  box plot of each model's per-dataset values (mean_estimates), points on top
-        #   mae_mse_bars.png     bar = mean of the bootstrap estimates (get_mean_bootstrap_estimates),
-        #                        error bar = bootstrap standard error (get_bootstrap_standard_error)
-        analysis = self.analysis
+        '''
+        arg1 mean_estimates: (baseline, champion) per-dataset estimates
+        arg2 bootstrap_means: (baseline, champion) mean of the bootstrap estimates
+        arg3 bootstrap_std_errors: (baseline, champion) bootstrap standard errors
+        return: None; per phases in results/metrics_analysis/hists/<phases>/: mae_mse_boxplot.png (per-dataset
+                values, points on top) and mae_mse_bars.png (bootstrap mean, error bar = bootstrap standard error)
+        source: Devore (2012), p. 252 (bootstrap standard error)
+        '''
+        a = self.analysis
         per_dataset_values = pd.concat(mean_estimates, ignore_index=True)
         means_table = pd.concat(bootstrap_means, ignore_index=True).set_index(['model_type', 'phases', 't'])
         std_error_table = pd.concat(bootstrap_std_errors, ignore_index=True).set_index(['model_type', 'phases', 't'])
-        ordered_models, group_colours = self._model_order_and_colours(set(per_dataset_values['model_type']))
+        ordered_models = self._models_present(set(per_dataset_values['model_type']))
+        group_colours = self._group_colours(ordered_models)
         jitter = np.random.default_rng(0)
-
-        for phases in analysis.phases:
-            output_folder = analysis.results_folder / analysis.hists_folder / self.phase_folders[phases]
+        for phases in a.phases:
+            output_folder = a.results_folder / a.hists_folder / self.PHASE_FOLDERS[phases]
             output_folder.mkdir(parents=True, exist_ok=True)
             phase_values = per_dataset_values[per_dataset_values['phases'] == phases]
             n_datasets = phase_values.groupby(['model_type', 't']).size().max()
 
-            # Box plot of the per-dataset values
             box_figure = Figure(figsize=(14, 9))
             error_metrics, axes_grid = self._error_metric_axes_grid(
                 box_figure, f'{phases}: MAE and MSE per dataset (each box = {n_datasets} per-dataset values, seeds averaged)')
             for row_index, metric in enumerate(error_metrics):
-                for column_index, horizon in enumerate(analysis.times):
+                for column_index, horizon in enumerate(a.times):
                     axes = axes_grid[row_index, column_index]
                     horizon_values = phase_values[phase_values['t'] == horizon]
                     model_values = [horizon_values.loc[horizon_values['model_type'] == name, metric].dropna().to_numpy()
@@ -1113,12 +1115,11 @@ class PlotStuff:
             box_figure.tight_layout(rect=(0, 0, 1, 0.96))
             box_figure.savefig(output_folder / 'mae_mse_boxplot.png', dpi=130)
 
-            # Bars of the bootstrap means with bootstrap standard error bars
             bar_figure = Figure(figsize=(14, 9))
             error_metrics, axes_grid = self._error_metric_axes_grid(
                 bar_figure, f'{phases}: mean of the bootstrap estimates, error bars = bootstrap standard error')
             for row_index, metric in enumerate(error_metrics):
-                for column_index, horizon in enumerate(analysis.times):
+                for column_index, horizon in enumerate(a.times):
                     axes = axes_grid[row_index, column_index]
                     keys = [(name, phases, horizon) for name in ordered_models]
                     bar_heights = np.array([means_table[metric].get(key, np.nan) for key in keys], dtype=float)
@@ -1129,523 +1130,551 @@ class PlotStuff:
                                   ecolor='#0b0b0b', elinewidth=1.2, capsize=4)
                     for position, (height, error) in enumerate(zip(bar_heights, bar_errors)):
                         if not np.isnan(height):
-                            label_height = height + (0 if np.isnan(error) else error)
-                            axes.annotate(f'{height:.2f}', (position, label_height), xytext=(0, 3),
-                                          textcoords='offset points', ha='center', fontsize=7.5, color='#5f5e5a')
+                            axes.annotate(f'{height:.2f}', (position, height + (0 if np.isnan(error) else error)),
+                                          xytext=(0, 3), textcoords='offset points', ha='center', fontsize=7.5,
+                                          color='#5f5e5a')
                     self._style_error_axes(axes, ordered_models, metric, horizon)
             self._error_group_legend(bar_figure)
             bar_figure.tight_layout(rect=(0, 0, 1, 0.96))
             bar_figure.savefig(output_folder / 'mae_mse_bars.png', dpi=130)
 
-    @matplotlib.rc_context(PAPER_RC)
-    def plot_mae_mse_grouped(self, mean_estimates: tuple[pd.DataFrame], bootstrap_means: tuple[pd.DataFrame],
-                             bootstrap_std_errors: tuple[pd.DataFrame],
-                             out_dir: str = r'C:\Users\Lewis\Documents\SWLG-Paper\figs\results\bootstrap',
-                             metrics: tuple[str, ...] = ('MAE', 'MSE'), kinds: tuple[str, ...] = ('box', 'bars'),
-                             log_x: bool = False, exclude: frozenset = frozenset()) -> None:
-        # Paper version of plot_mae_mse: horizontal, one figure per metric, and for each model four skinny
-        # boxes / bars, one per (t+6, phases), (t+6, no phases), (t+12, phases), (t+12, no phases).
-        # Works for any metric, e.g. metrics=('O2P lag',); for lags, green = closest to zero (posner included).
-        # kinds picks the box plot and/or bar chart, log_x puts the values on a log axis, and the models in
-        # exclude never get a green mark. (plot_train_time_grouped uses this for the training time.)
-        # Saved as <out_dir>/<metric>_boxplot_grouped.png and <metric>_bars_grouped.png (e.g. o2p_lag_...)
-        analysis = self.analysis
-        values = pd.concat(mean_estimates, ignore_index=True)
-        means_table = pd.concat(bootstrap_means, ignore_index=True).set_index(['model_type', 'phases', 't'])
-        std_error_table = pd.concat(bootstrap_std_errors, ignore_index=True).set_index(['model_type', 'phases', 't'])
-        models = [name for name in analysis.baseline_names + analysis.champion_names if name in set(values['model_type'])]
-        n_baselines = sum(name in analysis.baseline_names for name in models)
+    # ---------- bootstrap distribution of one model's metrics (paper, evaluation section) ----------
 
-        # (t, phases) combinations top to bottom within each model, with their palette colour and offset
-        conditions = [(t, p) for t in analysis.times for p in analysis.phases]
-        colours = dict(zip(conditions, [self.palette[1], self.palette[0], self.palette[5], self.palette[7]]))
-        labels = {(t, p): f"${t}$, {'phases' if p == 'phases' else 'no phases'}" for t, p in conditions}
-        height = 0.18
-        offsets = dict(zip(conditions, (np.arange(len(conditions)) - (len(conditions) - 1) / 2) * height))
-        jitter = np.random.default_rng(0)
-        out_dir = Path(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        def style(ax, metric: str, best_label: str) -> None:
-            ax.set_yticks(np.arange(len(models)), models)
-            ax.set_ylim(len(models) - 0.5, -0.5)   # first model at the top
-            ax.axhline(n_baselines - 0.5, color='#0b0b0b', ls='--', lw=0.8)   # baselines above, champions below
-            unit = {'MAE': 'ln flux', 'MSE': 'ln flux squared',
-                    'Train Time': 'seconds'}.get(metric, '5-min steps' if 'lag' in metric else '')
-            ax.set_xlabel(f'{metric} ({unit})' if unit else metric)
-            if log_x:
-                # Start the log axis just below the smallest mean of the non-excluded models, so a ~0 value
-                # (e.g. persistence's train time) doesn't stretch it; such models get a '≈ 0' label instead
-                ax.set_xscale('log')
-                model_means = means_table[metric].groupby(level='model_type').max()
-                floor = 0.5 * model_means.drop(index=list(exclude), errors='ignore').min()
-                ax.set_xlim(left=floor)
-                for row, name in enumerate(models):
-                    if model_means.get(name, np.nan) < floor:
-                        ax.text(floor * 1.15, row, '≈ 0', va='center')
-            ax.grid(axis='x', color='#e1e0d9', lw=0.5)
-            ax.set_axisbelow(True)
-            for side in ('top', 'right'):
-                ax.spines[side].set_visible(False)
-            handles = [Line2D([], [], color=colours[c], lw=8, label=labels[c]) for c in conditions]
-            handles.append(Line2D([], [], color=self.best_c, lw=2.5, label=best_label))
-            ax.figure.legend(handles=handles, loc='upper center', ncol=2, frameon=False)
-            ax.figure.tight_layout(rect=(0, 0, 1, 0.87))
-
-        def lowest(numbers, rule: str = 'min', exclude: set = frozenset()) -> int | None:
-            # index of the best value by rule ('min' smallest, 'zero' closest to zero, 'max' largest), ignoring
-            # NaN and the excluded models; None if every value is NaN
-            numbers = np.asarray(numbers, dtype=float)
-            if rule == 'zero':
-                numbers = np.abs(numbers)
-            elif rule == 'max':
-                numbers = -numbers
-            numbers[[name in exclude or name in always_excluded for name in models]] = np.nan
-            return None if np.isnan(numbers).all() else int(np.nanargmin(numbers))
-
-        always_excluded = exclude
-
-        for metric in metrics:
-            rule = analysis.metric_info.get(metric, {}).get('best', 'min')
-            is_lag = rule == 'zero'
-            best_word = {'zero': 'closest to 0', 'max': 'highest'}.get(rule, 'lowest')
-            # Persistence's lag is always exactly the horizon (zero spread), so it can't win a lag spread mark
-            spread_exclude = {'persistence'} if is_lag else frozenset()
-            file_name = metric.lower().replace(' ', '_')
-            if 'box' in kinds:
-                # Box plot of the per-dataset values (seeds averaged), points on top
-                fig = Figure(figsize=(6.5, 8))
-                ax = fig.subplots()
-                for c in conditions:
-                    t, p = c
-                    subset = values[(values['t'] == t) & (values['phases'] == p)]
-                    model_values = [subset.loc[subset['model_type'] == name, metric].dropna().to_numpy() for name in models]
-                    positions = np.arange(len(models)) + offsets[c]
-                    boxes = ax.boxplot(model_values, positions=positions, widths=height * 0.85, vert=False,
-                                       patch_artist=True, showfliers=False, manage_ticks=False,
-                                       medianprops=dict(color='#0b0b0b', lw=1.2))
-                    for box in boxes['boxes']:
-                        box.set(facecolor=to_rgba(colours[c], 0.35), edgecolor=colours[c], lw=1)
-                    for line in boxes['whiskers'] + boxes['caps']:
-                        line.set(color=colours[c], lw=0.8)
-                    for position, v in zip(positions, model_values):
-                        ax.scatter(v, position + jitter.uniform(-height * 0.25, height * 0.25, len(v)), s=6,
-                                   color=colours[c], edgecolor='none', zorder=3)
-                    # Green: lowest median and smallest spread (interquartile range) within this category
-                    medians = [np.median(v) if len(v) else np.nan for v in model_values]
-                    iqrs = [np.subtract(*np.percentile(v, [75, 25])) if len(v) else np.nan for v in model_values]
-                    if (i := lowest(medians, rule)) is not None:
-                        boxes['medians'][i].set(color=self.best_c, lw=2.5, zorder=4)
-                    if (i := lowest(iqrs, exclude=spread_exclude)) is not None:
-                        boxes['boxes'][i].set(edgecolor=self.best_c, lw=2)
-                style(ax, metric, f'{best_word} median / smallest IQR\n(within each category)')
-                fig.savefig(out_dir / f'{file_name}_boxplot_grouped.png', dpi=150)
-
-            if 'bars' in kinds:
-                # Bars of the bootstrap means with bootstrap standard error bars
-                fig = Figure(figsize=(6.5, 8))
-                ax = fig.subplots()
-                for c in conditions:
-                    t, p = c
-                    keys = [(name, p, t) for name in models]
-                    bar_lengths = np.array([means_table[metric].get(k, np.nan) for k in keys], dtype=float)
-                    bar_errors = np.array([std_error_table[metric].get(k, np.nan) for k in keys], dtype=float)
-                    positions = np.arange(len(models)) + offsets[c]
-                    bars = ax.barh(positions, bar_lengths, height=height * 0.85, color=colours[c])
-                    ax.errorbar(bar_lengths, positions, xerr=bar_errors, fmt='none', ecolor='#0b0b0b',
-                                elinewidth=0.8, capsize=2)
-                    # Green: lowest mean (bar outline) and smallest SE (error bar) within this category
-                    if (i := lowest(bar_lengths, rule)) is not None:
-                        bars[i].set(edgecolor=self.best_c, lw=2.5)
-                    if (i := lowest(bar_errors, exclude=spread_exclude)) is not None:
-                        ax.errorbar(bar_lengths[i], positions[i], xerr=bar_errors[i], fmt='none',
-                                    ecolor=self.best_c, elinewidth=2.5, capsize=3, zorder=4)
-                style(ax, metric, f'{best_word} mean / smallest SE\n(within each category)')
-                fig.savefig(out_dir / f'{file_name}_bars_grouped.png', dpi=150)
-
-    @matplotlib.rc_context(PAPER_RC)
-    def plot_f1_approaches(self, f1_table: pd.DataFrame,
-                           out_dir: str = r'C:\Users\Lewis\Documents\SWLG-Paper\figs\results\f1') -> None:
-        # F1 vs alert window for Torres's four alerting approaches (W, EW, EAW, AW), one figure per (t, phases)
-        # category with one panel per approach and one line per model: the mean over the datasets (seeds averaged
-        # per dataset) with a +- SE band (1/(B-1), as get_standard_error). Baselines dashed, champions solid.
-        # f1_table = metrics_analysis/csv/f1_approaches.csv (analysis.compute_f1_approaches).
-        # Saved as <out_dir>/f1_approaches_<t>_<phases>.png
+    def _model_dataset_metrics(self, model_type: str, phases: str, t: str) -> pd.DataFrame:
+        '''
+        arg1 model_type: model name, e.g. 'sin'
+        arg2 phases: 'phases' or 'nophases'
+        arg3 t: horizon, e.g. 't+6'
+        return: one row per dataset of the event-averaged metrics (mean_estimates.csv, event_avg mode)
+        source: none (utility)
+        '''
         a = self.analysis
-        keys = ['model_type', 'phases', 't', 'approach', 'alert_window']
-        per_dataset = f1_table.groupby(keys + ['dataset'])['F1'].mean().reset_index()
-        summary = per_dataset.groupby(keys)['F1'].agg(['mean', 'std', 'count']).reset_index()
-        summary['se'] = summary['std']          # spread of the per-dataset values, as in the other plots
-        models = [m for m in a.baseline_names + a.champion_names if m in set(summary['model_type'])]
-        colours = dict(zip(models, self.palette))
-        windows = sorted(summary['alert_window'].unique())
-        window_labels = {1: '5m', 3: '15m', 6: '30m', 9: '45m', 12: '1h', 24: '2h', 72: '6h'}
-        out_dir = Path(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        group = 'baseline' if model_type in a.baseline_names else 'champion'
+        d = pd.read_csv(a.csv_path(group, 'mean_estimates'))
+        return d[(d.model_type == model_type) & (d.phases == phases) & (d.t == t)]
 
-        for t in a.times:
-            for p in a.phases:
-                fig = Figure(figsize=(6.5, 6.5))
-                axes = fig.subplots(2, 2, sharex=True, sharey=True)
-                for ax, approach in zip(axes.flat, ['W', 'EW', 'EAW', 'AW']):
-                    for m in models:
-                        s = summary[(summary['model_type'] == m) & (summary['phases'] == p) & (summary['t'] == t)
-                                    & (summary['approach'] == approach)].set_index('alert_window').reindex(windows)
-                        x = np.arange(len(windows))
-                        ls = '--' if m in a.baseline_names else '-'
-                        ax.plot(x, s['mean'], ls, color=colours[m], lw=1.5, marker='o', ms=3, label=m)
-                        ax.fill_between(x, s['mean'] - s['se'], s['mean'] + s['se'], color=colours[m], alpha=0.12,
-                                        lw=0)
-                    ax.set_title(approach)
-                    ax.set_xticks(np.arange(len(windows)), [window_labels.get(w, str(w)) for w in windows])
-                    ax.set_ylim(0, 1)
-                    ax.grid(color='#e1e0d9', lw=0.5)
-                    for side in ('top', 'right'):
-                        ax.spines[side].set_visible(False)
-                for ax in axes[1]:
-                    ax.set_xlabel('alert window')
-                for ax in axes[:, 0]:
-                    ax.set_ylabel('F1')
-                handles, labels = axes[0, 0].get_legend_handles_labels()
-                fig.legend(handles, labels, loc='upper center', ncol=4, frameon=False)
-                fig.tight_layout(rect=(0, 0, 1, 0.88))
-                fig.savefig(out_dir / f'f1_approaches_{t}_{p}.png', dpi=150)
+    def _model_bootstrap_summary(self, name: str, model_type: str, phases: str, t: str) -> pd.Series:
+        '''
+        arg1 name: summary csv stem, e.g. 'mean_bootstrap_estimates', 'bootstrap_standard_errors', 'bootstrap_ci'
+        arg2 model_type: model name
+        arg3 phases: 'phases' or 'nophases'
+        arg4 t: horizon
+        return: that csv's row for (model_type, phases, t)
+        source: none (utility)
+        '''
+        group = 'baseline' if model_type in self.analysis.baseline_names else 'champion'
+        return self._load_summary(group, name).loc[(model_type, phases, t)]
 
-    def plot_train_time_grouped(self, train_times: pd.DataFrame,
-                                out_dir: str = r'C:\Users\Lewis\Documents\SWLG-Paper\figs\results\bootstrap') -> None:
-        # Grouped bar chart of the training time (seconds, log axis): mean over the datasets (seeds averaged per
-        # dataset, as in plot_train_time) with error bars = SE (1/(B-1)). Persistence isn't trained (~0 s), so it
-        # gets no green mark. train_times = metrics_analysis/csv/train_time.csv. Saved as <out_dir>/train_time_bars_grouped.png
-        keys = ['model_type', 'phases', 't']
-        per_dataset = train_times.groupby(keys + ['dataset'])['Train Time'].mean().reset_index()
-        means = per_dataset.groupby(keys)['Train Time'].mean().reset_index()
-        std_errors = per_dataset.groupby(keys)['Train Time'].std(ddof=1).reset_index()
-        self.plot_mae_mse_grouped((per_dataset,), (means,), (std_errors,), out_dir=out_dir, metrics=('Train Time',),
-                                  kinds=('bars',), log_x=True, exclude=frozenset({'persistence'}))
+    def _draw_bootstrap_metric_panel(self, ax: matplotlib.axes.Axes, values: np.ndarray, mean: float, se: float,
+                                     ci: tuple[float, float]) -> None:
+        '''
+        arg1 ax: axes
+        arg2 values: one metric value per bootstrap dataset
+        arg3 mean: bootstrap mean theta-bar
+        arg4 se: bootstrap standard error S_theta-hat
+        arg5 ci: (lower, upper) 95 % CI of theta-bar from bootstrap_ci.csv
+        return: None; relative-frequency histogram (bar = count / B), CI band, theta-bar line, theta-bar ± S lines,
+                values above the panel
+        source: Devore (2012), Sec. 1.2, pp. 20-21 (relative frequency histogram) | [[density-histograms]]
+        '''
+        ax.axvspan(*ci, color=self.palette[7], alpha=0.3, lw=0, label=r'95 % CI of $\bar{\theta}$')
+        heights, _, _ = ax.hist(values, bins=8, weights=np.full(len(values), 1 / len(values)), color=self.palette[0],
+                                edgecolor='black', lw=0.6)
+        ax.set_ylim(0, 1.2 * heights.max())
+        ax.yaxis.set_major_locator(MultipleLocator(0.1 if heights.max() <= 0.3 else 0.2))
+        ax.yaxis.set_major_formatter(FormatStrFormatter('%.1f'))
+        ax.xaxis.set_major_locator(MaxNLocator(4))
+        ax.axvline(mean, color=self.palette[5], ls='--', lw=1.2, label=r'$\bar{\theta}$')
+        ax.vlines([mean - se, mean + se], 0, 1, transform=ax.get_xaxis_transform(), color=self.SUMMARY_SE_C, ls=':',
+                  lw=1.2, label=r'$\bar{\theta} \pm S_{\hat{\theta}}$')
+        ax.set_title(rf'$\bar{{\theta}}$ = {mean:.2f},  $S_{{\hat{{\theta}}}}$ = {se:.2f}' + '\n'
+                     + f'95 % CI ({ci[0]:.2f}, {ci[1]:.2f})', fontsize=7, pad=2)
+        ax.set_facecolor(self.SUMMARY_PANEL_BG)
+        ax.set_axisbelow(True)
+        ax.grid(color='white', lw=0.6)
 
-    # ---------- RQ1 summary figures, AGU print style (AGU_RC above) ----------
-    # Persistence is the single reference; the other models are grouped empirical (posner) / statistical
-    # (linear regression) / machine learning (champions), separated by dashed lines.
-    RQ1_METRICS = ('MAE', 'PE', 'ln10 lag', 'F1')
-    RQ1_LABELS = {'persistence': 'Persistence', 'posner': 'Posner (2007)', 'linearregression': 'Linear regression',
-                  'nn': 'NN', 'rnn': 'RNN', 'rope': 'RoPE Transformer', 'sin': 'Sin Transformer',
-                  'zero': 'Zero Transformer', 'tft': 'TFT', 'chronos2': 'Chronos-2'}
-    RQ1_METRIC_LABELS = {'MAE': 'MAE', 'PE': 'PE', 'ln10 lag': 'Lag', 'F1': 'F1'}
-    RQ1_ARROWS = {'min': '\u2193 better', 'max': '\u2191 better', 'zero': '0 best'}
+    def _add_boxed_legend(self, fig: Figure, ax: matplotlib.axes.Axes) -> None:
+        '''
+        arg1 fig: figure
+        arg2 ax: axes whose handles are used
+        return: None; one-row legend at the top centre, black frame, light grey fill
+        source: none (utility)
+        '''
+        legend = fig.legend(*ax.get_legend_handles_labels(), loc='upper center', ncol=3, fontsize=8, frameon=True,
+                            fancybox=False)
+        legend.get_frame().set_edgecolor('black')
+        legend.get_frame().set_linewidth(0.8)
+        legend.get_frame().set_facecolor(self.SUMMARY_PANEL_BG)
+        legend.get_frame().set_alpha(1)
+
+    def plot_model_metric_summary(self, model_type: str = 'sin', phases: str = 'phases', t: str = 't+6',
+                                  out_dir: str | Path = PAPER_FIGS / 'evaluation' / 'evaluation_of_sep_time_intensity_profile_prediction'
+                                  / 'resampled_time_series_block_bootstrapping') -> None:
+        '''
+        arg1 model_type: model name
+        arg2 phases: 'phases' or 'nophases'
+        arg3 t: horizon
+        arg4 out_dir: folder for <model>_metrics_<t>_<phases>.png (e.g. sin_metrics_t6_phases)
+        return: None; bootstrap distribution of each metric over the B datasets, MAE/MSE/O2P lag/PE on top and
+                F1/HSS/TSS centred below; needs Analysis in 'event_avg' bootstrap mode
+        source: Devore (2012), p. 252 (bootstrap standard error, as in Analysis.get_bootstrap_standard_error)
+        '''
+        import matplotlib.pyplot as plt
+        d = self._model_dataset_metrics(model_type, phases, t)
+        means, ses, cis = (self._model_bootstrap_summary(n, model_type, phases, t)
+                           for n in ('mean_bootstrap_estimates', 'bootstrap_standard_errors', 'bootstrap_ci'))
+        with matplotlib.rc_context({'font.family': 'Times New Roman', 'font.size': 8}):
+            fig = plt.figure(figsize=(190 * self.MM, 4.2))
+            grid = fig.add_gridspec(2, 8)
+            slots = [grid[0, 0:2], grid[0, 2:4], grid[0, 4:6], grid[0, 6:8], grid[1, 1:3], grid[1, 3:5], grid[1, 5:7]]
+            axes = [fig.add_subplot(slot) for slot in slots]
+            for ax, (col, label) in zip(axes, self.SUMMARY_TOP_METRICS + self.SUMMARY_BOTTOM_METRICS):
+                self._draw_bootstrap_metric_panel(ax, d[col].to_numpy(float), float(means[col]), float(ses[col]),
+                                                  literal_eval(cis[col]))
+                ax.set_xlabel(label)
+            self._add_boxed_legend(fig, axes[0])
+            fig.tight_layout(rect=(0, 0, 1, 0.93))
+            self._save_paper_figure(fig, out_dir, f'{model_type}_metrics_{t.replace("+", "")}_{phases}', png_dpi=200)
+
+    # ---------- RQ1 summary figures (paper): every model against the persistence reference ----------
 
     def _rq1_setup(self, mean_estimates: tuple[pd.DataFrame], phases: str) -> dict:
-        # Per-dataset estimates (seeds averaged) of every model for the RQ1 figures, plus model order and colours.
-        # mean_estimates = load_mean_estimates(a) in 'event_avg' mode: (baseline, champion).
-        a = self.analysis
+        '''
+        arg1 mean_estimates: load_mean_estimates(a) in 'event_avg' mode: (baseline, champion)
+        arg2 phases: 'phases' or 'nophases'
+        return: per-dataset estimates of every model for one phases setting, the model groups, the row order
+                (persistence first), the model colours, what "best" means per RQ1 metric, the horizons, and the
+                number of bootstrap resamples B (distinct 'dataset' values)
+        source: none (utility)
+        '''
         df = pd.concat(mean_estimates)
         df = df[df['phases'] == phases].copy()
-        present = set(df['model_type'])
-        groups = [[m] for m in ('posner', 'linearregression') if m in present]
-        groups.append([m for m in a.champion_names if m in present])
-        groups = [g for g in groups if g]
-        p = self.palette
-        colours = {'persistence': '#0b0b0b', 'posner': p[5], 'linearregression': p[0], 'nn': p[1], 'rnn': p[3],
-                   'rope': p[7], 'sin': p[2], 'zero': p[4], 'tft': p[6], 'chronos2': '#777777'}
-        best = {m: self.metric_best[m] for m in self.RQ1_METRICS}
+        groups = self._model_groups(set(df['model_type']))
         return dict(df=df, groups=groups, models=['persistence'] + [m for g in groups for m in g],
-                    colours=colours, best=best, times=list(a.times))
+                    colours=self.MODEL_COLOURS, best={m: self.metric_best[m] for m in self.RQ1_METRICS},
+                    times=list(self.analysis.times), n_resamples=df['dataset'].nunique())
 
     @staticmethod
     def _rq1_values(df: pd.DataFrame, t: str, model: str, metric: str) -> np.ndarray:
+        '''
+        arg1 df: per-dataset estimates
+        arg2 t: horizon
+        arg3 model: model
+        arg4 metric: metric
+        return: that model's per-dataset values of the metric at that horizon, NaN dropped
+        source: none (utility)
+        '''
         return df[(df['t'] == t) & (df['model_type'] == model)][metric].dropna().to_numpy()
 
-    def _rq1_cohens_d(self, s: dict, t: str, model: str, metric: str) -> float:
-        # (model - persistence) / pooled SD across datasets, signed so positive = better
-        def score(v):
-            rule = s['best'][metric]
-            return -np.abs(v) if rule == 'zero' else (-v if rule == 'min' else v)
-        x = score(self._rq1_values(s['df'], t, model, metric))
-        r = score(self._rq1_values(s['df'], t, 'persistence', metric))
-        if len(x) < 2 or len(r) < 2:
-            return np.nan
-        pooled = np.sqrt((x.var(ddof=1) + r.var(ddof=1)) / 2)
-        return (x.mean() - r.mean()) / pooled if pooled > 0 else 0.0
+    @staticmethod
+    def _horizon_label(t: str) -> str:
+        '''
+        arg1 t: horizon, e.g. 't+6'
+        return: e.g. 't+6 (30 min ahead)'
+        source: none (utility)
+        '''
+        return f'{t} ({int(t[2:]) * 5} min ahead)'
 
-    def plot_rq1_heatmap(self, mean_estimates: tuple[pd.DataFrame], phases: str = 'nophases',
-                         out_dir: str = r'C:\Users\Lewis\Documents\SWLG-Paper\figs\results\rq1') -> None:
-        # One panel per horizon: rows = models, columns = metrics, cell = mean over the bootstrap datasets,
-        # colour = Cohen's d vs persistence (blue better, orange worse; colour-blind safe).
-        # Saved as <out_dir>/rq1_heatmap_<phases>.pdf (+ .png preview).
+    def _style_grid_heatmap(self, ax: matplotlib.axes.Axes, n_rows: int, n_cols: int,
+                            reference_line: bool = True) -> None:
+        '''
+        arg1 ax: axes holding an imshow grid
+        arg2 n_rows: number of rows
+        arg3 n_cols: number of columns
+        arg4 reference_line: draw a black line under the first (reference) row
+        return: None; ticks on top, white cell borders, no tick marks or spines
+        source: none (utility)
+        '''
+        ax.xaxis.tick_top()
+        ax.set_xticks(np.arange(-0.5, n_cols), minor=True)
+        ax.set_yticks(np.arange(-0.5, n_rows), minor=True)
+        ax.grid(which='minor', color='white', lw=1.0)
+        if reference_line:
+            ax.axhline(0.5, color='#0b0b0b', lw=1.0)
+        ax.tick_params(which='both', length=0)
+        self._hide_spines(ax, ('top', 'right', 'bottom', 'left'))
+
+    def _persistence_rows(self, test_table: pd.DataFrame, phases: str, t: str) -> pd.DataFrame:
+        '''
+        arg1 test_table: welch_test or levene_test CSV (Analysis.perform_welch_test / perform_levene_test)
+        arg2 phases: 'phases' or 'nophases'
+        arg3 t: horizon
+        return: the rows testing a model against persistence for that phases setting and horizon
+        source: none (utility)
+        '''
+        return test_table[(test_table['baseline'] == self.analysis.baseline_h0) & (test_table['phases'] == phases)
+                          & (test_table['t'] == t)]
+
+    def _test_grid(self, test_table: pd.DataFrame, phases: str, t: str, models: list[str], column: str) -> np.ndarray:
+        '''
+        arg1 test_table: welch_test or levene_test CSV
+        arg2 phases: 'phases' or 'nophases'
+        arg3 t: horizon
+        arg4 models: row order
+        arg5 column: column to tabulate, e.g. 'p_value'
+        return: (len(models), len(RQ1_METRICS)) that column for each model against persistence, NaN where not tested
+        source: none (utility)
+        '''
+        return (self._persistence_rows(test_table, phases, t)
+                .pivot_table(index='model_type', columns='metric', values=column)
+                .reindex(index=models, columns=list(self.RQ1_METRICS)).to_numpy(float))
+
+    @staticmethod
+    def _format_p_value(p: float, floor: float = 1e-6) -> str:
+        '''
+        arg1 p: p-value
+        arg2 floor: smallest p the test can resolve (1/B for a bootstrap test with B resamples)
+        return: '<floor' below the floor, one significant figure in e-notation below 0.001 (so cells near the
+                Bonferroni level stay readable), else three decimals; '-' for NaN
+        source: none (utility)
+        '''
+        return '-' if np.isnan(p) else f'<{floor:g}' if p < floor else f'{p:.0e}' if p < 0.001 else f'{p:.3f}'
+
+    def _draw_test_panel(self, ax: matplotlib.axes.Axes, p: np.ndarray, models: list[str], alpha: float,
+                         column_labels: list[str], p_floor: float = 1e-6) -> None:
+        '''
+        arg1 ax: axes
+        arg2 p: (models, columns) one-sided p-values against persistence
+        arg3 models: row names
+        arg4 alpha: significance level
+        arg5 column_labels: one label per column of p
+        arg6 p_floor: smallest resolvable p, written as '<p_floor' (1/B for a bootstrap test)
+        return: None; green = reject H0, red = don't reject, grey = not tested; p-value written in each cell
+        source: none (utility)
+        '''
+        cmap = ListedColormap([self.KEEP_C, self.REJECT_C])
+        cmap.set_bad(self.NA_C)
+        ax.imshow(np.ma.masked_invalid(np.where(np.isnan(p), np.nan, p < alpha)), cmap=cmap,
+                  norm=BoundaryNorm([-0.5, 0.5, 1.5], 2), aspect='auto')
+        for (i, j), value in np.ndenumerate(p):
+            ax.text(j, i, self._format_p_value(value, p_floor), ha='center', va='center', fontsize=7,
+                    color='#0b0b0b' if np.isnan(value) else 'white')
+        ax.set_xticks(range(p.shape[1]), column_labels)
+        ax.set_yticks(range(len(models)), [self.RQ1_LABELS.get(m, m) for m in models])
+        self._style_grid_heatmap(ax, len(models), p.shape[1], reference_line=False)
+
+    def _plot_rq1_test_heatmap(self, test_table: pd.DataFrame, test_label: str, reject_label: str,
+                               metric_labels: dict, stem: str, out_dir: str | Path, p_floor: float = 1e-6) -> None:
+        '''
+        arg1 test_table: welch_test, levene_test or paired_bootstrap_test CSV
+        arg2 test_label: test name for the legend title
+        arg3 reject_label: what rejecting H0 means, for the legend
+        arg4 metric_labels: column label per metric
+        arg5 stem: output file name without suffix
+        arg6 out_dir: output folder (.png)
+        arg7 p_floor: smallest resolvable p, written as '<p_floor'
+        return: None; 2 x 2 panels: rows = no phases (top) / phases (bottom), columns = horizons; one row per model
+                tested against persistence, one-sided p in each cell, green = reject H0 at the Bonferroni level
+                (alpha / number of tests, the table's alpha_bonferroni column)
+        source: Weisstein, "Bonferroni Correction", MathWorld, https://mathworld.wolfram.com/BonferroniCorrection.html
+        '''
         import matplotlib.pyplot as plt
-        from matplotlib.colors import LinearSegmentedColormap, Normalize
-        s = self._rq1_setup(mean_estimates, phases)
-        metrics, models, best = self.RQ1_METRICS, s['models'], s['best']
-        cmap = LinearSegmentedColormap.from_list('worse_better', [self.palette[5], '#e1e0d9', self.palette[1]])
-        cmap.set_bad('#ffffff')
-        norm = Normalize(-2, 2)
-        breaks = np.cumsum([len(g) for g in s['groups']])[:-1]
+        a = self.analysis
+        tested = set(test_table.loc[test_table['baseline'] == a.baseline_h0, 'model_type'])
+        models = [m for g in self._model_groups(tested) for m in g]
+        alpha = float(test_table['alpha_bonferroni'].iloc[0])
+        phase_order = ('nophases', 'phases')
         with matplotlib.rc_context(self.AGU_RC):
-            fig, axes = plt.subplots(1, len(s["times"]), sharey=True,
-                                     figsize=(self.AGU_TWO_COL, (30 + 6 * len(models)) * self.MM))
-            axes = np.atleast_1d(axes)
-            for k, (ax, t) in enumerate(zip(axes, s['times'])):
-                grid = np.full((len(models), len(metrics)), np.nan)
-                for i, mod in enumerate(models):
-                    for j, m in enumerate(metrics):
-                        if mod != 'persistence':
-                            grid[i, j] = self._rq1_cohens_d(s, t, mod, m)
-                        v = self._rq1_values(s['df'], t, mod, m)
-                        ax.text(j, i, f'{v.mean():.2f}' if len(v) else '-', ha='center', va='center', fontsize=7,
-                                weight='bold' if mod == 'persistence' else 'normal', color='#0b0b0b')
-                im = ax.imshow(np.ma.masked_invalid(grid), cmap=cmap, norm=norm, aspect='auto')
-                ax.set_xticks(range(len(metrics)))
-                ax.set_xticklabels([f'{self.RQ1_METRIC_LABELS[m]}\n({self.RQ1_ARROWS[best[m]]})' for m in metrics])
-                ax.xaxis.tick_top()
-                ax.set_yticks(range(len(models)))
-                ax.set_yticklabels([self.RQ1_LABELS.get(m, m) for m in models])
-                ax.tick_params(length=0)
-                ax.axhline(0.5, color='#0b0b0b', lw=1.0)
-                for b in breaks:
-                    ax.axhline(b + 0.5, color='#0b0b0b', lw=0.6, ls='--')
-                ax.set_xticks(np.arange(-0.5, len(metrics)), minor=True)
-                ax.set_yticks(np.arange(-0.5, len(models)), minor=True)
-                ax.grid(which='minor', color='white', lw=1.0)
-                ax.tick_params(which='minor', length=0)
-                for side in ax.spines.values():
-                    side.set_visible(False)
-                ax.set_xlabel(f'{t} ({int(t[2:]) * 5} min ahead)', labelpad=4)
-                self.agu_panel_label(ax, 'abcdefgh'[k], x=-0.01 if k else -0.38, y=1.13)
-            cb = fig.colorbar(im, ax=axes, orientation='vertical', fraction=0.025, pad=0.02, extend='both')
-            cb.set_label("Cohen's d vs persistence\n(\u2190 worse | better \u2192)")
-            cb.outline.set_linewidth(0.5)
-            out = Path(out_dir)
-            out.mkdir(parents=True, exist_ok=True)
-            fig.savefig(out / f'rq1_heatmap_{phases}.pdf')
-            fig.savefig(out / f'rq1_heatmap_{phases}.png', dpi=300)
-            plt.close(fig)
+            fig, axes = plt.subplots(len(phase_order), len(a.times), sharey=True, squeeze=False,
+                                     figsize=(self.AGU_TWO_COL, len(phase_order) * (30 + 6 * len(models)) * self.MM))
+            for r, phases in enumerate(phase_order):
+                for c, t in enumerate(a.times):
+                    ax = axes[r, c]
+                    self._draw_test_panel(ax, self._test_grid(test_table, phases, t, models, 'p_value'), models,
+                                          alpha, [metric_labels[m] for m in self.RQ1_METRICS], p_floor)
+                    ax.set_xlabel(self._horizon_label(t), labelpad=4)
+                    self.agu_panel_label(ax, 'abcdefgh'[r * len(a.times) + c], x=-0.01 if c else -0.32, y=1.13)
+            handles = [Patch(facecolor=self.REJECT_C, label='Reject $H_0$\n' + reject_label),
+                       Patch(facecolor=self.KEEP_C, label="Don't reject $H_0$")]
+            fig.legend(handles=handles, title=f'{test_label}\ncells: one-sided p',
+                       loc='center left', bbox_to_anchor=(0.86, 0.5), frameon=False, handlelength=1.2)
+            fig.subplots_adjust(left=0.17, right=0.84, top=0.86, bottom=0.07, hspace=0.75, wspace=0.08)
+            for r, phases in enumerate(phase_order):
+                left, right = axes[r, 0].get_position(), axes[r, -1].get_position()
+                fig.text((left.x0 + right.x1) / 2, left.y1 + 0.095, self.PHASE_TITLES[phases].capitalize(),
+                         ha='center', va='bottom', fontsize=9, weight='bold')
+            self._save_paper_figure(fig, out_dir, stem)
 
-    def plot_rq1_box(self, mean_estimates: tuple[pd.DataFrame], phases: str = 'nophases',
-                     out_dir: str = r'C:\Users\Lewis\Documents\SWLG-Paper\figs\results\rq1') -> None:
-        # One panel per metric: horizontal box plot (median, quartiles, whiskers 1.5 IQR) per model and horizon,
-        # with the per-dataset scores as dots and the persistence medians as vertical lines.
-        # Saved as <out_dir>/rq1_box_<phases>.pdf (+ .png preview).
+    def plot_rq1_welch_heatmap(self, welch_test: pd.DataFrame,
+                               out_dir: str | Path = PAPER_FIGS / 'results' / 'rq1') -> None:
+        '''
+        arg1 welch_test: welch_test_event_avg.csv (Analysis.perform_welch_test, one-sided, H_A: model better)
+        arg2 out_dir: output folder for rq1_welch.png
+        return: None; 2 x 2 heatmap (no phases / phases x horizons) of the one-sided p-values against persistence;
+                green = better than persistence, red = not; lags compared as |lag|
+        source: Devore (2012), pp. 357-358, two-sample (Welch) t test
+        '''
+        self._plot_rq1_test_heatmap(welch_test, 'Welch t-test', '(better than\npersistence)',
+                                    {**self.RQ1_METRIC_LABELS, 'ln10 lag': '|Lag|'}, 'rq1_welch', out_dir)
+
+    def plot_rq1_levene_heatmap(self, levene_test: pd.DataFrame,
+                                out_dir: str | Path = PAPER_FIGS / 'results' / 'rq1') -> None:
+        '''
+        arg1 levene_test: levene_test_event_avg.csv (Analysis.perform_levene_test, one-sided,
+                          H_A: smaller spread than persistence)
+        arg2 out_dir: output folder for rq1_levene.png
+        return: None; 2 x 2 heatmap (no phases / phases x horizons) of the one-sided p-values against persistence;
+                green = smaller spread across the bootstrap datasets, red = not; lags tested as raw (signed) values
+        source: UNVERIFIED — course lecture notes p. 195 (Levene's test, median centre), as in Analysis.perform_levene_test
+        '''
+        self._plot_rq1_test_heatmap(levene_test, "Levene's test", '(smaller spread\nthan persistence)',
+                                    self.RQ1_METRIC_LABELS, 'rq1_levene', out_dir)
+
+    def plot_rq1_paired_bootstrap_heatmap(self, paired_bootstrap_test: pd.DataFrame,
+                                          out_dir: str | Path = PAPER_FIGS / 'results' / 'rq1') -> None:
+        '''
+        arg1 paired_bootstrap_test: paired_bootstrap_test.csv (Analysis.perform_paired_bootstrap_test, one-sided,
+                                    H_A: model better, pairs = the B test-set resamples)
+        arg2 out_dir: output folder for rq1_paired_bootstrap.png
+        return: None; 2 x 2 heatmap (no phases / phases x horizons) of the one-sided p-values against persistence;
+                green = better than persistence, red = not; lags compared as mean |lag|
+        source: Koehn (2004), EMNLP, Sec. 6 (paired bootstrap resampling) | [[bootstrap-before-or-after-train-test-split]]
+        '''
+        self._plot_rq1_test_heatmap(paired_bootstrap_test, 'Paired bootstrap', '(better than\npersistence)',
+                                    {**self.RQ1_METRIC_LABELS, 'ln10 lag': '|Lag|'}, 'rq1_paired_bootstrap', out_dir,
+                                    p_floor=1 / int(paired_bootstrap_test['n_resamples'].max()))
+
+    def plot_rq1_dm_heatmap(self, dm_test: pd.DataFrame,
+                            out_dir: str | Path = PAPER_FIGS / 'results' / 'rq1') -> None:
+        '''
+        arg1 dm_test: diebold_mariano_test.csv (Analysis.perform_diebold_mariano_test, one-sided,
+                      H_A: smaller expected squared error than persistence, median p over seeds)
+        arg2 out_dir: output folder for rq1_diebold_mariano.png
+        return: None; one heatmap, rows = models, columns = (no phases, phases) x horizons, median one-sided p in each
+                cell, green = reject H0 at the table's alpha_bonferroni (significance level / number of models)
+        source: Real Statistics, "Diebold-Mariano Test",
+                https://real-statistics.com/time-series-analysis/forecasting-accuracy/diebold-mariano-test/
+        '''
         import matplotlib.pyplot as plt
-        s = self._rq1_setup(mean_estimates, phases)
-        metrics, best, colours, times = self.RQ1_METRICS, s['best'], s['colours'], s['times']
-        ypos, y = {'persistence': -1.4}, 0.0      # reference on top, small gap between model types
+        a = self.analysis
+        models = [m for g in self._model_groups(set(dm_test['model_type'])) for m in g]
+        columns = [(phases, t) for phases in ('nophases', 'phases') for t in a.times]
+        p = (dm_test.set_index(['model_type', 'phases', 't'])['p_value']
+             .unstack(['phases', 't']).reindex(index=models, columns=columns).to_numpy(float))
+        labels = [f"{self.PHASE_TITLES[phases]}\n{t} ({int(t[2:]) * 5} min)" for phases, t in columns]
+        with matplotlib.rc_context(self.AGU_RC):
+            fig, ax = plt.subplots(figsize=(self.AGU_TWO_COL * 0.75, (30 + 6 * len(models)) * self.MM))
+            self._draw_test_panel(ax, p, models, float(dm_test['alpha_bonferroni'].iloc[0]), labels)
+            handles = [Patch(facecolor=self.REJECT_C, label='Reject $H_0$\n(smaller squared\nerror than\npersistence)'),
+                       Patch(facecolor=self.KEEP_C, label="Don't reject $H_0$")]
+            fig.legend(handles=handles, title='Diebold-Mariano\ncells: one-sided p', loc='center left',
+                       bbox_to_anchor=(0.80, 0.5), frameon=False, handlelength=1.2)
+            fig.subplots_adjust(left=0.24, right=0.78, top=0.80, bottom=0.04)
+            self._save_paper_figure(fig, out_dir, 'rq1_diebold_mariano')
+
+    def _rq1_box_rows(self, s: dict) -> dict:
+        '''
+        arg1 s: output of _rq1_setup
+        return: model -> y position: persistence on top, then each model group with a small gap between groups
+        source: none (utility)
+        '''
+        ypos, y = {'persistence': -1.4}, 0.0
         for g in s['groups']:
             for mod in g:
                 ypos[mod] = y
                 y += 1
             y += 0.4
+        return ypos
+
+    @staticmethod
+    def _rq1_box_props(colour: str, horizon_index: int) -> dict:
+        '''
+        arg1 colour: model colour
+        arg2 horizon_index: 0 for the first horizon (t+6), 1 for the second (t+12)
+        return: boxprops: first horizon solid fill; second horizon light fill, diagonal hatching and dashed outline
+        source: none (utility)
+        '''
+        if horizon_index == 0:
+            return dict(facecolor=to_rgba(colour, 0.35), edgecolor=colour, linewidth=0.6)
+        return dict(facecolor=to_rgba(colour, 0.12), edgecolor=colour, linewidth=0.6, linestyle=(0, (2, 1)),
+                    hatch='//////')
+
+    def _draw_rq1_box_panel(self, ax: matplotlib.axes.Axes, s: dict, metric: str, ypos: dict,
+                            rng: np.random.Generator) -> None:
+        '''
+        arg1 ax: axes
+        arg2 s: output of _rq1_setup
+        arg3 metric: RQ1 metric
+        arg4 ypos: model -> y position (_rq1_box_rows)
+        arg5 rng: generator for the vertical jitter of the dots
+        return: None; per model and horizon a horizontal box (median, quartiles, whiskers to the furthest point within
+                1.5 IQR, Tukey's rule), every resample as a small dot (marker per horizon), persistence median per
+                horizon as a vertical line (own colour and style)
+        source: Devore (2012), Sec. 1.4 (boxplots, outliers beyond 1.5 fourth spreads); page UNVERIFIED
+        '''
+        times = s['times']
         offsets = dict(zip(times, np.linspace(-0.19, 0.19, len(times))))
-        markers = dict(zip(times, ['o', 's', '^', 'D']))
-        line_styles = ['-', ':', '--', '-.']
+        for i, t in enumerate(times):
+            ax.axvline(np.median(self._rq1_values(s['df'], t, 'persistence', metric)), color=self.PERSISTENCE_LINE_C[i],
+                       lw=0.8, ls=self.PERSISTENCE_LINE_LS[i], zorder=1)
+            for mod in ypos:
+                v = self._rq1_values(s['df'], t, mod, metric)
+                if not len(v):
+                    continue
+                c, y0 = s['colours'].get(mod, '#777777'), ypos[mod] + offsets[t]
+                ax.boxplot(v, positions=[y0], orientation='horizontal', widths=0.3, patch_artist=True,
+                           showfliers=False, boxprops=self._rq1_box_props(c, i),
+                           medianprops=dict(color=c, lw=1.2), whiskerprops=dict(color=c, lw=0.6),
+                           capprops=dict(color=c, lw=0.6), zorder=2)
+                ax.scatter(v, y0 + rng.uniform(-0.08, 0.08, len(v)), s=0.5, color=c, lw=0, alpha=0.5,
+                           marker=self.HORIZON_MARKERS[i], zorder=3)
+        ax.grid(axis='x', color=self.GRID_C, lw=0.5)
+        ax.set_xlabel(self.RQ1_METRIC_LABELS[metric])
+        ax.tick_params(axis='y', length=0)
+
+    @staticmethod
+    def _draw_better_arrow(ax: matplotlib.axes.Axes, rule: str, y: float = -0.3) -> None:
+        '''
+        arg1 ax: axes (x limits already final)
+        arg2 rule: 'min' (arrow left), 'max' (arrow right) or 'zero' (two arrows pointing at x = 0)
+        arg3 y: height of the arrow in axes fraction (negative = below the axis)
+        return: None; arrow(s) under the panel pointing towards better values
+        source: none (utility)
+        '''
+        style = dict(arrowstyle='-|>,head_width=0.25,head_length=0.5', lw=1.0, color='#0b0b0b')
+        if rule == 'zero':
+            lo, hi = ax.get_xlim()
+            x0 = (0 - lo) / (hi - lo)
+            pairs = [(max(x0 - 0.26, 0.0), x0 - 0.02), (min(x0 + 0.26, 1.0), x0 + 0.02)]
+        else:
+            pairs = [(0.66, 0.34)] if rule == 'min' else [(0.34, 0.66)]
+        for tail, head in pairs:
+            ax.annotate('', xy=(head, y), xytext=(tail, y), xycoords='axes fraction', arrowprops=style,
+                        annotation_clip=False)
+
+    def _rq1_box_legend(self, times: list[str], n_resamples: int) -> tuple[list, list[str]]:
+        '''
+        arg1 times: horizons
+        arg2 n_resamples: number of bootstrap resamples B
+        return: (handles, labels): box style + dot marker per horizon, persistence median line per horizon, and a
+                blank-handle entry 'B = n_resamples'
+        source: none (utility)
+        '''
+        handles = [(Patch(**self._rq1_box_props('#555555', i)),
+                    Line2D([], [], marker=self.HORIZON_MARKERS[i], ls='', color='#555555', ms=2))
+                   for i in range(len(times))]
+        handles += [Line2D([], [], color=self.PERSISTENCE_LINE_C[i], lw=0.8, ls=self.PERSISTENCE_LINE_LS[i])
+                    for i in range(len(times))]
+        handles += [Line2D([], [], ls='')]
+        labels = ([f'{t} ({int(t[2:]) * 5} min)' for t in times] + [f'Persistence median, {t}' for t in times]
+                  + [f'$B$ = {n_resamples}'])
+        return handles, labels
+
+    def plot_rq1_box(self, mean_estimates: tuple[pd.DataFrame], phases: str = 'nophases',
+                     out_dir: str | Path = PAPER_FIGS / 'results' / 'rq1') -> None:
+        '''
+        arg1 mean_estimates: load_mean_estimates(a) in 'event_avg' mode: (baseline, champion)
+        arg2 phases: 'phases' or 'nophases'
+        arg3 out_dir: output folder for rq1_box_<phases>.png
+        return: None; one panel per RQ1 metric (_draw_rq1_box_panel) with a "better" arrow under each,
+                titled 'Bootstrap Distributions of Metric Estimates - Phases' / '- No Phases'
+        source: Devore (2012), Sec. 1.4 (boxplots); page UNVERIFIED
+        '''
+        import matplotlib.pyplot as plt
+        s = self._rq1_setup(mean_estimates, phases)
+        metrics = self.RQ1_METRICS
+        ypos = self._rq1_box_rows(s)
         rng = np.random.default_rng(0)
-        n_cols = 2
-        n_rows = int(np.ceil(len(metrics) / n_cols))
-        height = min((20 + 8.5 * len(ypos)) * n_rows + 12, 228) * self.MM     # AGU max height 228 mm
+        n_rows = int(np.ceil(len(metrics) / 2))
+        height = min((26 + 8.5 * len(ypos)) * n_rows + 12, self.AGU_MAX_H_MM) * self.MM
         with matplotlib.rc_context(self.AGU_RC):
-            fig, axs = plt.subplots(n_rows, n_cols, figsize=(self.AGU_TWO_COL, height), sharey=True)
+            fig, axs = plt.subplots(n_rows, 2, figsize=(self.AGU_TWO_COL, height), sharey=True)
             axs = axs.ravel()
             for k, (ax, m) in enumerate(zip(axs, metrics)):
-                for i, t in enumerate(times):
-                    ax.axvline(np.median(self._rq1_values(s['df'], t, 'persistence', m)), color='#0b0b0b', lw=0.6,
-                               ls=line_styles[i], zorder=1)
-                    for mod in ypos:
-                        v = self._rq1_values(s['df'], t, mod, m)
-                        if not len(v):
-                            continue
-                        c, y0 = colours.get(mod, '#777777'), ypos[mod] + offsets[t]
-                        ax.boxplot(v, positions=[y0], vert=False, widths=0.3, patch_artist=True, showfliers=False,
-                                   boxprops=dict(facecolor=c, alpha=0.35 if i == 0 else 0.15, edgecolor=c, lw=0.6),
-                                   medianprops=dict(color=c, lw=1.2), whiskerprops=dict(color=c, lw=0.6),
-                                   capprops=dict(color=c, lw=0.6), zorder=2)
-                        ax.scatter(v, y0 + rng.uniform(-0.08, 0.08, len(v)), s=5, color=c, edgecolor='#0b0b0b',
-                                   lw=0.25, marker=markers[t], zorder=3)
-                if best[m] == 'zero':
-                    ax.axvline(0, color=self.palette[0], lw=0.5, ls='--')
-                for g in s['groups']:
-                    ax.axhline(ypos[g[0]] - 0.7, color='#999999', lw=0.5, ls='--')
-                ax.grid(axis='x', color='#e1e0d9', lw=0.5)
-                ax.set_xlabel(f'{self.RQ1_METRIC_LABELS[m]} ({self.RQ1_ARROWS[best[m]]})')
-                ax.tick_params(axis='y', length=0)
+                self._draw_rq1_box_panel(ax, s, m, ypos, rng)
                 self.agu_panel_label(ax, 'abcdefgh'[k], x=0.0, y=1.02)
-            axs[0].set_yticks(list(ypos.values()))
-            axs[0].set_yticklabels([self.RQ1_LABELS.get(m, m) for m in ypos])
+            axs[0].set_yticks(list(ypos.values()), [self.RQ1_LABELS.get(m, m) for m in ypos])
             axs[0].invert_yaxis()
             for ax in axs[len(metrics):]:
                 ax.axis('off')
-            handles = [Line2D([], [], marker=markers[t], ls='', color='#888888', mec='#0b0b0b', mew=0.3, ms=4,
-                              label=f'{t} ({int(t[2:]) * 5} min), ' + ('darker box' if i == 0 else 'lighter box'))
-                       for i, t in enumerate(times)]
-            handles += [Line2D([], [], color='#0b0b0b', lw=0.6, ls=line_styles[i], label=f'Persistence median, {t}')
-                        for i, t in enumerate(times)]
-            fig.tight_layout(w_pad=0.6, h_pad=1.0, rect=(0, 0.04, 1, 1))
-            fig.legend(handles=handles, loc='lower center', ncol=len(handles), bbox_to_anchor=(0.5, 0.0),
-                       handletextpad=0.4, columnspacing=1.2)
-            out = Path(out_dir)
-            out.mkdir(parents=True, exist_ok=True)
-            fig.savefig(out / f'rq1_box_{phases}.pdf')
-            fig.savefig(out / f'rq1_box_{phases}.png', dpi=300)
-            plt.close(fig)
+            fig.suptitle(f'Bootstrap Distributions of Metric Estimates - {self.PHASE_TITLES[phases]}', fontsize=9, weight='bold')
+            fig.tight_layout(w_pad=0.6, h_pad=2.4, rect=(0, 0.06, 1, 1))
+            for ax, m in zip(axs, metrics):
+                self._draw_better_arrow(ax, s['best'][m], y=-0.215)
+            handles, labels = self._rq1_box_legend(s['times'], s['n_resamples'])
+            fig.legend(handles, labels, loc='lower center', ncol=len(handles), bbox_to_anchor=(0.5, 0.0),
+                       handletextpad=0.4, columnspacing=1.2, handler_map={tuple: HandlerTuple(ndivide=None)})
+            self._save_paper_figure(fig, out_dir, f'rq1_box_{phases}')
 
-    @staticmethod
-    def _adjust_p(p: np.ndarray, method: str = 'bonferroni') -> np.ndarray:
-        # Multiple-comparison adjusted p-values, capped at 1.
-        # 'bonferroni': p x number of tests. 'holm': Holm-Bonferroni step-down (less strict, same error control).
-        p = np.asarray(p, dtype=float)
-        if method == 'bonferroni':
-            return np.minimum(p * len(p), 1.0)
-        order = np.argsort(p)
-        adjusted = np.empty_like(p)
-        running = 0.0
-        for k, i in enumerate(order):
-            running = max(running, (len(p) - k) * p[i])
-            adjusted[i] = min(running, 1.0)
-        return adjusted
-
-    def _rq1_tests(self, s: dict, test: str, correction: str = 'bonferroni') -> pd.DataFrame:
-        # Every model vs persistence on every RQ1 metric: Cohen's d (positive = better) and two-sided p-value,
-        # adjusted ('bonferroni' or 'holm') over all models x metrics within each horizon -> column p_adj.
-        # test = 'welch' (independent samples, as in the RQ1 hypothesis tests) or 'paired' (paired t-test on the
-        # bootstrap datasets both models were scored on).
-        from scipy import stats
-        rows = []
-        for t in s['times']:
-            for mod in s['models'][1:]:
-                for m in self.RQ1_METRICS:
-                    rule = s['best'][m]
-                    sub = s['df'][(s['df']['t'] == t) & s['df']['model_type'].isin([mod, 'persistence'])]
-                    wide = sub.pivot_table(index='dataset', columns='model_type', values=m)
-                    if mod not in wide or 'persistence' not in wide:
-                        continue
-                    if rule == 'zero':
-                        wide = wide.abs()           # lag: closeness to 0
-                    x, r = wide[mod].dropna(), wide['persistence'].dropna()
-                    if len(x) < 2 or len(r) < 2:
-                        continue
-                    if test == 'paired':
-                        both = wide[[mod, 'persistence']].dropna()
-                        p = stats.ttest_rel(both[mod], both['persistence']).pvalue if len(both) > 1 else np.nan
-                    else:
-                        p = stats.ttest_ind(x, r, equal_var=False).pvalue
-                    rows.append(dict(t=t, model=mod, metric=m, d=self._rq1_cohens_d(s, t, mod, m), p=p))
-        tests = pd.DataFrame(rows)
-        tests['p_adj'] = np.nan
-        for t, idx in tests.groupby('t').groups.items():
-            ok = tests.loc[idx, 'p'].notna()
-            tests.loc[ok[ok].index, 'p_adj'] = self._adjust_p(tests.loc[ok[ok].index, 'p'].to_numpy(), correction)
-        return tests
-
-    def plot_rq1_volcano(self, mean_estimates: tuple[pd.DataFrame], phases: str = 'nophases', test: str = 'welch',
-                         correction: str = 'bonferroni',
-                         out_dir: str = r'C:\Users\Lewis\Documents\SWLG-Paper\figs\results\rq1') -> None:
-        # Volcano plot, one panel per horizon: each point is one model x metric, x = Cohen's d vs persistence
-        # (positive = better), y = -log10(adjusted two-sided p; Bonferroni by default, or Holm).
-        # Colour = model, marker = metric.
-        # Dashed lines at p = 0.05 and 0.01. Upper right = significantly and substantially better than persistence.
-        # Saved as <out_dir>/rq1_volcano_<phases>.pdf (+ .png preview) and the numbers as rq1_tests_<phases>.csv.
+    def plot_rq1_box_metric(self, mean_estimates: tuple[pd.DataFrame], metric: str = 'MAE', phases: str = 'nophases',
+                            out_dir: str | Path = PAPER_FIGS / 'results' / 'rq1') -> None:
+        '''
+        arg1 mean_estimates: load_mean_estimates(a) in 'event_avg' mode: (baseline, champion)
+        arg2 metric: one RQ1 metric, e.g. 'MAE'
+        arg3 phases: 'phases' or 'nophases'
+        arg4 out_dir: output folder for rq1_box_<metric>_<phases>.png
+        return: None; the single-metric version of plot_rq1_box, same panel, arrow and legend, titled e.g.
+                'Bootstrap Distribution of MAE Estimates - No Phases'
+        source: Devore (2012), Sec. 1.4 (boxplots); page UNVERIFIED
+        '''
         import matplotlib.pyplot as plt
         s = self._rq1_setup(mean_estimates, phases)
-        tests = self._rq1_tests(s, test, correction)
-        markers = dict(zip(self.RQ1_METRICS, ['o', 's', '^', 'D', 'v']))
-        tests['logp'] = -np.log10(tests['p_adj'].clip(lower=1e-12))
-        y_top = max(3.0, np.nanmax(tests['logp']) * 1.08)
-        x_lim = max(2.5, np.nanmax(np.abs(tests['d'])) * 1.08)
+        ypos = self._rq1_box_rows(s)
         with matplotlib.rc_context(self.AGU_RC):
-            fig, axes = plt.subplots(1, len(s['times']), sharey=True, figsize=(self.AGU_TWO_COL, 72 * self.MM))
-            axes = np.atleast_1d(axes)
-            for k, (ax, t) in enumerate(zip(axes, s['times'])):
-                ax.axhspan(-np.log10(0.05), y_top, xmin=0.5, xmax=1, color=self.palette[1], alpha=0.06, lw=0)
-                ax.axhspan(-np.log10(0.05), y_top, xmin=0, xmax=0.5, color=self.palette[5], alpha=0.06, lw=0)
-                # Significance threshold p = 0.05, with the two regions labelled
-                p_y = -np.log10(0.05)
-                ax.axhline(p_y, color='#0b0b0b', lw=0.6, ls='--')
-                ax.text(x_lim * 0.97, p_y + 0.08, 'significant (p < 0.05)', fontsize=6, va='bottom', ha='right')
-                ax.text(x_lim * 0.97, p_y - 0.08, 'not significant', fontsize=6, va='top', ha='right')
-                ax.axvline(0, color='#0b0b0b', lw=0.6)
-                # Large-effect cut-off |d| = 0.8 (Cohen), the same for every metric since d is standardised
-                for sign in (-1, 1):
-                    ax.axvline(sign * 0.8, color='#888888', lw=0.6, ls='-.')
-                sub = tests[tests['t'] == t]
-                for _, r in sub.iterrows():
-                    ax.scatter(r['d'], r['logp'], marker=markers[r['metric']], s=22,
-                               color=s['colours'].get(r['model'], '#777777'), edgecolor='#0b0b0b', lw=0.4, zorder=3)
-                ax.set_xlim(-x_lim, x_lim)
-                ax.set_ylim(0, y_top)
-                ax.grid(color='#e1e0d9', lw=0.5)
-                ax.set_xlabel("Cohen's d vs persistence  (\u2190 worse | better \u2192)")
-                ax.set_title(f'{t} ({int(t[2:]) * 5} min ahead)')
-                self.agu_panel_label(ax, 'abcdefgh'[k], x=0.0, y=1.02)
-            axes[0].set_ylabel(r'$-\log_{10}$(' + correction.capitalize() + '-adjusted p)')
-            model_handles = [Line2D([], [], marker='o', ls='', color=s['colours'].get(m, '#777777'), mec='#0b0b0b',
-                                    mew=0.4, ms=5, label=self.RQ1_LABELS.get(m, m)) for m in s['models'][1:]]
-            metric_handles = [Line2D([], [], marker=markers[m], ls='', color='#bbbbbb', mec='#0b0b0b', mew=0.4, ms=5,
-                                     label=self.RQ1_METRIC_LABELS[m]) for m in self.RQ1_METRICS]
-            metric_handles += [Line2D([], [], color='#888888', lw=0.6, ls='-.', label='|d| = 0.8 (large effect)')]
-            fig.tight_layout(rect=(0, 0.17, 1, 1))
-            fig.legend(handles=model_handles, loc='lower center', ncol=4, bbox_to_anchor=(0.5, 0.055),
-                       handletextpad=0.3, columnspacing=1.0)
-            fig.legend(handles=metric_handles, loc='lower center', ncol=len(metric_handles),
-                       bbox_to_anchor=(0.5, 0.0), handletextpad=0.3, columnspacing=1.0)
-            out = Path(out_dir)
-            out.mkdir(parents=True, exist_ok=True)
-            fig.savefig(out / f'rq1_volcano_{phases}.pdf')
-            fig.savefig(out / f'rq1_volcano_{phases}.png', dpi=300)
-            plt.close(fig)
-            tests.drop(columns='logp').to_csv(out / f'rq1_tests_{phases}.csv', index=False, float_format='%.4g')
+            fig, ax = plt.subplots(figsize=(120 * self.MM, (40 + 8.5 * len(ypos)) * self.MM))
+            self._draw_rq1_box_panel(ax, s, metric, ypos, np.random.default_rng(0))
+            ax.set_yticks(list(ypos.values()), [self.RQ1_LABELS.get(m, m) for m in ypos])
+            ax.invert_yaxis()
+            ax.set_title(f'Bootstrap Distribution of {self.RQ1_METRIC_LABELS[metric]} Estimates - {self.PHASE_TITLES[phases]}',
+                         fontsize=9, weight='bold')
+            fig.tight_layout(rect=(0, 0.12, 1, 1))
+            self._draw_better_arrow(ax, s['best'][metric], y=-0.125)
+            handles, labels = self._rq1_box_legend(s['times'], s['n_resamples'])
+            fig.legend(handles, labels, loc='lower center', ncol=2, bbox_to_anchor=(0.5, 0.0), handletextpad=0.4,
+                       columnspacing=1.2, handler_map={tuple: HandlerTuple(ndivide=None)})
+            self._save_paper_figure(fig, out_dir, f'rq1_box_{metric.lower().replace(" ", "")}_{phases}')
 
-    # ---------- RQ2 figure, AGU print style ----------
-    def plot_rq2_warning(self, warning_times: pd.DataFrame, phases: str = 'nophases', show_bands: bool = False,
-                         out_dir: str = r'C:\Users\Lewis\Documents\SWLG-Paper\figs\results\rq2') -> None:
-        # Share of SEP events warned at least R minutes before the 10 pfu crossing, against the assumed satellite
-        # response time R; one panel per horizon, one line per model. Per bootstrap dataset the share is averaged over
-        # seeds; line = mean over datasets (show_bands: + 2.5-97.5 % range over datasets). Shaded: electron head start
-        # (~17-55 min); dotted vertical: the forecast horizon.
-        # warning_times = analysis.compute_warning_times(...). Saved as <out_dir>/rq2_warning_<phases>.pdf (+ .png)
+    # ---------- RQ5 figure (paper) ----------
+
+    def plot_rq5_warning(self, warning_times: pd.DataFrame, phases: str = 'nophases', show_bands: bool = False,
+                         out_dir: str | Path = PAPER_FIGS / 'results' / 'rq5') -> None:
+        '''
+        arg1 warning_times: analysis.compute_warning_times(...) output
+        arg2 phases: 'phases' or 'nophases'
+        arg3 show_bands: add the 2.5-97.5 % range over datasets
+        arg4 out_dir: output folder for rq5_warning_<phases>.png
+        return: None; share of SEP events warned at least R minutes before the 10 pfu crossing against the assumed
+                satellite response time R, one panel per horizon, one line per model (mean over datasets of the
+                seed-averaged share); shaded: electron head start (~17-55 min); dotted vertical: forecast horizon
+        source: none (utility); electron head start: UNVERIFIED — range given by the author
+        '''
         import matplotlib.pyplot as plt
         a = self.analysis
         df = warning_times[warning_times['phases'] == phases]
         present = set(df['model_type'])
-        order = ['persistence'] + [m for m in ('posner', 'linearregression') if m in present] + \
-                [m for m in a.champion_names if m in present]
-        order = [m for m in order if m in present]
-        p = self.palette
-        colours = {'persistence': '#0b0b0b', 'posner': p[5], 'linearregression': p[0], 'nn': p[1], 'rnn': p[3],
-                   'rope': p[7], 'sin': p[2], 'zero': p[4], 'tft': p[6], 'chronos2': '#777777'}
-        R = np.arange(5, 125, 5)
+        order = [m for m in ['persistence'] + [m for g in self._model_groups(present) for m in g] if m in present]
+        response = np.arange(5, 125, 5)
         with matplotlib.rc_context(self.AGU_RC):
             fig, axes = plt.subplots(1, len(a.times), sharey=True, figsize=(self.AGU_TWO_COL, 70 * self.MM))
             axes = np.atleast_1d(axes)
             for k, (ax, t) in enumerate(zip(axes, a.times)):
                 h_min = int(t[2:]) * 5
-                ax.axvspan(17, 55, color='#e1e0d9', alpha=0.6, lw=0, zorder=0)
+                ax.axvspan(17, 55, color=self.GRID_C, alpha=0.6, lw=0, zorder=0)
                 ax.axvline(h_min, color='#0b0b0b', lw=0.6, ls=':', zorder=1)
                 for mod in order:
                     m = df[(df['t'] == t) & (df['model_type'] == mod)]
                     if m.empty:
                         continue
-                    curves = np.array([[(d['warning_min'] >= r).mean() for r in R]
+                    curves = np.array([(d['warning_min'].to_numpy()[:, None] >= response).mean(axis=0)
                                        for _, d in m.groupby('dataset')])
-                    c = colours.get(mod, '#777777')
-                    ls = '--' if mod in a.baseline_names else '-'
-                    ax.plot(R, curves.mean(axis=0), ls, color=c, lw=1.2, label=self.RQ1_LABELS.get(mod, mod),
-                            zorder=3)
+                    c = self.MODEL_COLOURS.get(mod, '#777777')
+                    ax.plot(response, curves.mean(axis=0), '--' if mod in a.baseline_names else '-', color=c, lw=1.2,
+                            label=self.RQ1_LABELS.get(mod, mod), zorder=3)
                     if show_bands and len(curves) > 1:
                         lo, hi = np.percentile(curves, [2.5, 97.5], axis=0)
-                        ax.fill_between(R, lo, hi, color=c, alpha=0.10, lw=0, zorder=2)
-                ax.set_xlim(R[0], R[-1])
+                        ax.fill_between(response, lo, hi, color=c, alpha=0.10, lw=0, zorder=2)
+                ax.set_xlim(response[0], response[-1])
                 ax.set_ylim(0, 1)
                 ax.set_xlabel('Assumed satellite response time R (min)')
                 ax.set_title(f'{t} ({h_min} min ahead)')
-                ax.grid(color='#e1e0d9', lw=0.5)
+                ax.grid(color=self.GRID_C, lw=0.5)
                 self.agu_panel_label(ax, 'abcdefgh'[k], x=0.0, y=1.02)
             axes[0].set_ylabel('Share of events warned \u2265 R ahead')
             handles, labels = axes[0].get_legend_handles_labels()
-            handles += [plt.Rectangle((0, 0), 1, 1, color='#e1e0d9', alpha=0.6),
+            handles += [plt.Rectangle((0, 0), 1, 1, color=self.GRID_C, alpha=0.6),
                         Line2D([], [], color='#0b0b0b', lw=0.6, ls=':')]
             labels += ['Electron head start (~17\u201355 min)', 'Forecast horizon']
             fig.tight_layout(rect=(0, 0.16, 1, 1))
             fig.legend(handles, labels, loc='lower center', ncol=5, bbox_to_anchor=(0.5, 0.0),
                        handletextpad=0.4, columnspacing=1.0)
-            out = Path(out_dir)
-            out.mkdir(parents=True, exist_ok=True)
-            fig.savefig(out / f'rq2_warning_{phases}.pdf')
-            fig.savefig(out / f'rq2_warning_{phases}.png', dpi=300)
-            plt.close(fig)
+            self._save_paper_figure(fig, out_dir, f'rq5_warning_{phases}')

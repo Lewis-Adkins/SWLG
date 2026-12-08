@@ -3,16 +3,16 @@ import torch.nn as nn
 
 class Zero(nn.Module):
     def __init__(self, input_size=3, dim_val=32, n_heads=4,
-                 n_encoder_layers=2, dropout=0.1, window_size=25):
+                 n_encoder_layers=2, dim_feedforward=128, dropout=0.1, window_size=25):
         super().__init__()
         self.name = "zero"
-        self.tytpe = "champion"
+        self.type = "champion"
         self.input_layer = nn.Linear(input_size, dim_val)
         self.pos_encoding = nn.Parameter(torch.zeros(1, window_size, dim_val))
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=dim_val,
             nhead=n_heads,
-            dim_feedforward=dim_val * 4,
+            dim_feedforward=dim_feedforward,
             dropout=dropout,
             batch_first=True,
             norm_first= True,

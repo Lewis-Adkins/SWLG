@@ -59,7 +59,7 @@ Each null hypothesis says the champion ($c$) is no better than the baseline ($b$
 
 ---
 
-# RQ2: What is the relationship between forecasting performance and the scale of machine-learning models?
+# RQ2: Does forecasting performance improve when  increasing machine-learning model complexity?
 
 RQ1 gives an initial reading of how each model predicts protons. Now add complexity (embedding length `dim_val`, `n_layers`, `n_encoder_layers`, `n_heads`, batch size, etc.) and compare the new >10 MeV predictions with RQ1. Transformers have been proposed to scale better than NN and RNN models [Xu 2025](https://arxiv.org/html/2501.01394v1).
 
@@ -91,7 +91,7 @@ Take each model at the scale where skill plateaus in RQ2, then look for further 
 
 ---
 
-# RQ4: At what lead time do models' high-energy proton predictions cross a degradation threshold?
+# RQ4: At what lead time do models' high-energy proton predictions cross a threshold of degraded acceptable accuracy?
 
 With a fixed 2 h SEP window, how far ahead can models predict >10 MeV protons with acceptable accuracy (e.g. 30, 60, 90, 120, 150 min)? The ML community calls this "length generalization" [[Kazemnejad 2023]].
 

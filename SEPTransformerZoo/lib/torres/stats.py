@@ -238,6 +238,39 @@ def f1_counts(targets, predictions, threshold=np.log(10)):
     return f1, tp, fp, fn, tn
 
 
+def heidke_skill_score_2(tp: np.ndarray, fp: np.ndarray, fn: np.ndarray, tn: np.ndarray) -> np.ndarray:
+    '''
+    arg1 tp: true positives (forecast yes, event observed)
+    arg2 fp: false positives (forecast yes, no event)
+    arg3 fn: false negatives (forecast no, event observed)
+    arg4 tn: true negatives (forecast no, no event)
+    return: HSS2 = 2(TP*TN - FN*FP) / (P(FN + TN) + N(TP + FP)), with P = TP + FN and N = FP + TN;
+            skill relative to a random forecast, in [-1, 1]; NaN where the denominator is 0
+    source: Camporeale (2019), Space Weather 17(8), 1166-1207, doi:10.1029/2018SW002061, Sec. 4.4.3, Table 3; [[forecast-skill-scores]]
+    '''
+    tp, fp, fn, tn = (np.asarray(x, dtype=float) for x in (tp, fp, fn, tn))
+    positives, negatives = tp + fn, fp + tn
+    denominator = positives * (fn + tn) + negatives * (tp + fp)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(denominator > 0, 2 * (tp * tn - fn * fp) / denominator, np.nan)
+
+
+def true_skill_score(tp: np.ndarray, fp: np.ndarray, fn: np.ndarray, tn: np.ndarray) -> np.ndarray:
+    '''
+    arg1 tp: true positives (forecast yes, event observed)
+    arg2 fp: false positives (forecast yes, no event)
+    arg3 fn: false negatives (forecast no, event observed)
+    arg4 tn: true negatives (forecast no, no event)
+    return: TSS = TPR - FPR = TP / (TP + FN) - FP / (FP + TN), in [-1, 1], unbiased with respect to class
+            imbalance; NaN where there are no observed positives or no observed negatives
+    source: Camporeale (2019), Space Weather 17(8), 1166-1207, doi:10.1029/2018SW002061, Sec. 4.4.3, Table 3; [[forecast-skill-scores]]
+    '''
+    tp, fp, fn, tn = (np.asarray(x, dtype=float) for x in (tp, fp, fn, tn))
+    defined = (tp + fn > 0) & (fp + tn > 0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(defined, tp / (tp + fn) - fp / (fp + tn), np.nan)
+
+
 def calc_feature_importance(estimator, features):
     """
     Calculate the relative importance of each input feature.

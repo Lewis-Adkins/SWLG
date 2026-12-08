@@ -8,6 +8,20 @@ class BaselineModel:
     def __init__(self, config:dict):
         self.config = config
 
+    def run_on_datasets(self, datasets: dict, prediction_time: int, event_times: list, paths: dict) -> None:
+        '''
+        arg1 datasets: dataset id -> DataFrame; all share the same training part, only the test part differs
+        arg2 prediction_time: forecast horizon in 5-min steps
+        arg3 event_times: event timestamps
+        arg4 paths: dataset id -> results folder for that dataset and horizon
+        return: None; default for models that fit in seconds: their usual train-and-predict run on each dataset
+                (the training part is identical, so each run fits the same model); ChampionModel overrides this
+                to train once and predict on every test part
+        source: none (utility) | [[bootstrap-before-or-after-train-test-split]]
+        '''
+        for ds, data in datasets.items():
+            self.run(data=data, prediction_time=prediction_time, event_times=event_times, path=paths[ds])
+
     def test_events(self, event_times: list[list[str]], targets_test: dict) -> list[list[str]]:
         # The events evaluate() scores: the ones inside this run's test targets (rule in lib/utils/events.py)
         return [event_times[i] for i in find_test_events(list(targets_test.keys()), event_times)]

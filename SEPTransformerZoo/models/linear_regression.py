@@ -1,57 +1,63 @@
-import pandas as pd
 from datetime import datetime
+
 import numpy as np
+import pandas as pd
 from sklearn import linear_model
+
 from models.baseline_model import BaselineModel
 
-PROTON_ROW = 2  # pair_input_output stacks rows as [electron, electron_high, proton, (phases...)]
+
+def flatten_windows(windows: np.ndarray) -> np.ndarray:
+    '''
+    arg1 windows: (n, channels, 25) input windows from pair_input_output
+    return: (n, channels * 25) design matrix, one predictor per channel and time step
+    source: none (utility)
+    '''
+    return windows.reshape(len(windows), -1).astype(np.float64)
+
+
+def fit_direct_regression(train_windows: np.ndarray, train_targets: np.ndarray) -> linear_model.LinearRegression:
+    '''
+    arg1 train_windows: (n, channels, 25) training windows (electron, electron_high, proton, and the phase channels if used)
+    arg2 train_targets: (n,) ln proton flux at t + prediction_time for each window
+    return: least-squares multiple linear regression of the future proton flux on every channel and step of the window
+    source: Devore (2012), Sec. 13.4, p. 553 (general additive multiple regression model) and p. 557 (least squares estimates)
+    '''
+    return linear_model.LinearRegression().fit(flatten_windows(train_windows), train_targets)
 
 
 class LinearRegression(BaselineModel):
-    """Proton-only autoregressive linear model.
+    '''
+    Direct multiple linear regression baseline: the proton flux at t + prediction_time as a linear function
+    of the whole 2 h input window of every channel (electrons and protons, plus phases when use_phases is set).
+    '''
 
-    Fits a one-step-ahead AR(25) on the past 2 h of proton flux (no electron or
-    phase inputs), then rolls it out recursively, feeding each prediction back in,
-    until it reaches t + prediction_time.
-    """
-    def __init__(self, config:dict):
+    def __init__(self, config: dict) -> None:
+        '''
+        arg1 config: the run configuration
+        return: None
+        source: none (utility)
+        '''
         super().__init__(config)
-
         self.name = "linearregression"
         self.type = "baseline"
 
-
-    def run(self, data:pd.DataFrame, prediction_time:float, event_times:any, path:str)-> np.array:
-        # Same instances / split / test targets as every other baseline, so scoring lines up
-        trains, _, tests, targets_tests = super().run(data=data, prediction_time=prediction_time)
-        proton = data['proton'].values.astype(np.float64)
-
-        # Proton window only; train instance i is the window ending at t = 24 + i
-        X_train = trains[:, PROTON_ROW, :].astype(np.float64)
-        X_test = tests[:, PROTON_ROW, :].astype(np.float64)
-        y_train_1step = proton[24 + 1: 24 + 1 + len(X_train)]  # proton[t + 1]
-
+    def run(self, data: pd.DataFrame, prediction_time: float, event_times: list, path: str) -> np.ndarray:
+        '''
+        arg1 data: one bootstrap dataset
+        arg2 prediction_time: forecast horizon in 5-min steps
+        arg3 event_times: event timestamps
+        arg4 path: run folder for predictions.txt and results.txt
+        return: the test-set predictions; also writes predictions.txt and the evaluation
+        source: Devore (2012), Sec. 13.4, pp. 553-557, multiple regression fitted by least squares
+        '''
+        train, targets_train, test, targets_test = super().run(data=data, prediction_time=prediction_time)
         start_time = datetime.now()
-        lr_model = linear_model.LinearRegression()
-        lr_model.fit(X_train, y_train_1step)
-
-        # Recursive rollout: slide the window forward, appending each 1-step prediction
-        window = X_test.copy()
-        for _ in range(int(prediction_time)):
-            next_step = lr_model.predict(window)
-            window = np.concatenate([window[:, 1:], next_step[:, None]], axis=1)
-        y_pred = window[:, -1]
+        model = fit_direct_regression(train, targets_train)
+        y_pred = model.predict(flatten_windows(test))
         train_time = datetime.now() - start_time
-
-
-        # Only events whose full onset..peak span is present in this variant's
-        # test set (works for the real dataset and any block-partitioned variant).
-        event_times_test = self.test_events(event_times, targets_tests)
-        target_times = list(targets_tests.keys())
-        predictions = {target_times[i]: y_pred[i] for i in range(len(y_pred))}
-
-
+        event_times_test = self.test_events(event_times, targets_test)
+        predictions = dict(zip(targets_test.keys(), y_pred))
         np.savetxt(f"{path}/predictions.txt", y_pred, fmt='%.7f')
-        self.evaluate(targets_tests, predictions, event_times_test, data, path=path, train_time=train_time)
-
+        self.evaluate(targets_test, predictions, event_times_test, data, path=path, train_time=train_time)
         return y_pred

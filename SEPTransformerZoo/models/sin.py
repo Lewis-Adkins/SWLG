@@ -13,7 +13,7 @@ def sinusoidal_positional_encoding(window_size, dim_val):
 
 class Sin(nn.Module):
     def __init__(self, input_size=3, dim_val=32, n_heads=4,
-                 n_encoder_layers=2, dropout=0.1, window_size=25):
+                 n_encoder_layers=2, dim_feedforward=128, dropout=0.1, window_size=25):
         super().__init__()
         self.name = "sin"
         self.type = "champion"
@@ -22,7 +22,7 @@ class Sin(nn.Module):
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=dim_val,
             nhead=n_heads,
-            dim_feedforward=dim_val * 4,
+            dim_feedforward=dim_feedforward,
             dropout=dropout,
             batch_first=True,
             norm_first= True,
